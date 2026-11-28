@@ -267,7 +267,10 @@ func startChildAt(t *testing.T, path, home, run string, args ...string) *child {
 	c := &child{out: &lockedBuffer{}, done: make(chan error, 1)}
 	c.cmd = exec.Command(path, args...) //nolint:gosec // this test binary
 	c.cmd.Env = childEnv(home, run)
-	c.cmd.Stdout, c.cmd.Stderr = c.out, c.out
+	_ = os.MkdirAll("/tmp/childlogs", 0o755)
+	lf, _ := os.Create(filepath.Join("/tmp/childlogs", strings.ReplaceAll(t.Name(), "/", "_")+".log"))
+	c.cmd.Stdout = io.MultiWriter(c.out, lf)
+	c.cmd.Stderr = c.cmd.Stdout
 	// Its own process group, as under launchd, so cleanup can end a supervisor's child too:
 	// one left behind would hold the output pipe open and keep Wait from returning.
 	c.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

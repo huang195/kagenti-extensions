@@ -27,7 +27,10 @@ jobs:
           go build -tags "${TAGS}" ./...
           go test -race -tags "${TAGS}" -c -o /tmp/cortex.test .
           ( sleep 330; echo "=== WATCHDOG $(date -u) ==="; ps -axo pid,ppid,pgid,etime,stat,command | grep -E 'cortex|syspolicy|XProtect|MRT' | grep -v grep
-            for p in $(pgrep -x cortex); do echo "--- lsof $p"; lsof -p $p | grep -E 'TCP|PIPE|sqlite|\.db' ; done ) &
+            for f in /tmp/childlogs/*; do echo "--- $f"; tail -c 6000 "$f"; done
+            for g in /var/folders/*/*/T/TestSupervisor_*/001/bin/cortex-gateway; do [ -x "$g" ] || continue; echo "--- time $g --version"; ( time "$g" --version ) 2>&1 | tail -5; done ) &
+          mkdir -p /tmp/fresh && for i in 1 2; do cp /tmp/cortex.test /tmp/fresh/c$i; s=$(date +%s); /tmp/fresh/c$i --version >/dev/null 2>&1; echo "first exec of fresh copy $i: $(( $(date +%s) - s ))s"; s=$(date +%s); /tmp/fresh/c$i --version >/dev/null 2>&1; echo "second exec of copy $i: $(( $(date +%s) - s ))s"; done
+          ls -l /tmp/cortex.test
           /tmp/cortex.test -test.v -test.timeout 6m 2>&1 | tee /tmp/out.log | grep -E '^(=== RUN|--- |PASS|FAIL|ok|panic)'
           exit ${PIPESTATUS[0]}
       - name: Full output on failure

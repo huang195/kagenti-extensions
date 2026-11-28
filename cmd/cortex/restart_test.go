@@ -60,6 +60,7 @@ func TestMain(m *testing.M) {
 		if slices.Contains(os.Args[1:], "-supervise") {
 			endWithTest()
 			superviseRestartDelay = time.Millisecond
+			gatewayVersionTimeout = time.Hour
 			slog.SetLogLoggerLevel(slog.LevelDebug)
 			main()
 			os.Exit(0)

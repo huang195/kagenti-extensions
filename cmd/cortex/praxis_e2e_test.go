@@ -13,6 +13,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"runtime/debug"
 	"fmt"
 	"io"
 	"log/slog"
@@ -91,7 +92,30 @@ func (o *mockOrigin) lastHeader(t *testing.T) http.Header {
 
 // dial sends every address to the origin (Decision 15).
 func (o *mockOrigin) dial(ctx context.Context, network, _ string) (net.Conn, error) {
-	return (&net.Dialer{}).DialContext(ctx, network, o.Listener.Addr().String())
+	c, err := (&net.Dialer{}).DialContext(ctx, network, o.Listener.Addr().String())
+	if err != nil {
+		return nil, err
+	}
+	return &traceConn{Conn: c}, nil
+}
+
+// traceConn is throwaway flake instrumentation: it prints a stack on every Close
+// and read error, so a run that reproduces the cut-stream flake names the closer.
+type traceConn struct {
+	net.Conn
+}
+
+func (t *traceConn) Close() error {
+	fmt.Printf("TRACECONN close %s->%s\n%s\n", t.Conn.LocalAddr(), t.Conn.RemoteAddr(), string(debug.Stack()))
+	return t.Conn.Close()
+}
+
+func (t *traceConn) Read(b []byte) (int, error) {
+	n, err := t.Conn.Read(b)
+	if err != nil {
+		fmt.Printf("TRACECONN read error %s->%s: %v\n%s\n", t.Conn.LocalAddr(), t.Conn.RemoteAddr(), err, string(debug.Stack()))
+	}
+	return n, err
 }
 
 // e2eRates prices every host and model at one rate, for both chains.

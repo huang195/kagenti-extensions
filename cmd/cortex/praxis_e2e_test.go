@@ -118,6 +118,43 @@ func (t *traceConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
+func (t *traceConn) Write(b []byte) (int, error) {
+	n, err := t.Conn.Write(b)
+	if err != nil {
+		fmt.Printf("TRACECONN write error %s->%s: %v\n", t.Conn.LocalAddr(), t.Conn.RemoteAddr(), err)
+	}
+	return n, err
+}
+
+// traceBody logs read errors on the egress's outbound request body: the
+// inbound body the gateway sent. The writeLoop closes the origin conn when
+// this read fails, so the error string names the flake's cause.
+type traceBody struct {
+	rc io.ReadCloser
+}
+
+func (b *traceBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if err != nil {
+		fmt.Printf("TRACEBODY read error: %v (already read n=%d)\n", err, n)
+	}
+	return n, err
+}
+
+func (b *traceBody) Close() error { return b.rc.Close() }
+
+// traceRT wraps the egress's upstream transport so its request body is a traceBody.
+type traceRT struct {
+	rt http.RoundTripper
+}
+
+func (t *traceRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		req.Body = &traceBody{rc: req.Body}
+	}
+	return t.rt.RoundTrip(req)
+}
+
 // e2eRates prices every host and model at one rate, for both chains.
 func e2eRates(t *testing.T) *pricing.Registry {
 	t.Helper()
@@ -263,6 +300,7 @@ func newPraxisChain(t *testing.T, origin *mockOrigin, opts chainOpts) *chain {
 	if err != nil {
 		t.Fatal(err)
 	}
+	up.Transport = &traceRT{rt: up.Transport}
 	c.ready = hopReady(t, c.cfg.Praxis.ListenAddr())
 	// The gateway starts after the hop, so the first probe fails. The next one follows at once.
 	orig := praxisProbeEvery

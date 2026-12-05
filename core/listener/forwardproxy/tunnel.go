@@ -788,11 +788,38 @@ func (s *Server) tunnelServe(w http.ResponseWriter, r *http.Request, pctx *pipel
 		return
 	}
 	markBridged(tl)
-	tlsbridge.ServeConnIdle(gconn, s.bridgedHandler(r.Host, tl, t, uconn), s.BridgedIdleTimeout)
-	// Until T3 gives the tunnel its own upstream client, the one handshaked
-	// connection lives on the tunnel context; close it when serving ends.
+	uc := tunnelUpstreamClient(uconn, s.tunnelHeaderTimeout)
+	tlsbridge.ServeConnIdle(gconn, s.bridgedHandler(r.Host, tl, t, uc), s.BridgedIdleTimeout)
+	// The guest side is done. The one upstream connection the tunnel owns goes
+	// with it: a later decrypted request never opens a second leg the tunnel's
+	// rules never covered.
+	uc.CloseIdleConnections()
 	_ = uconn.Close()
 	tl.finish()
+}
+
+// tunnelUpstreamClient is the one-connection client of an intercepted tunnel:
+// every decrypted request of the connection rides the single TLS connection
+// its CONNECT handshaked, so the tunnel's RootCAs stay the verify on that leg
+// and no second connection is ever opened behind its rules (#2088). headerTimeout
+// is the server's own response-header ceiling for its re-origination client;
+// zero keeps it unset, as on the default client.
+func tunnelUpstreamClient(conn *tls.Conn, headerTimeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		MaxConnsPerHost:       1,
+		MaxIdleConnsPerHost:   1,
+		ForceAttemptHTTP2:     false,
+		ResponseHeaderTimeout: headerTimeout,
+	}
+	used := false
+	tr.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+		if used {
+			return nil, errors.New("the tunnel's upstream connection is gone")
+		}
+		used = true
+		return conn, nil
+	}
+	return &http.Client{Transport: tr}
 }
 
 // interceptAnswer records the status a binding's Intercept wrote, so the rows
@@ -809,23 +836,23 @@ func (a *interceptAnswer) WriteHeader(code int) {
 	a.ResponseWriter.WriteHeader(code)
 }
 
-// tunnelKey carries a bound tunnel and its one handshaked upstream connection on
-// the context of each request the tunnel decrypts. T3's serveOutbound reads them
+// tunnelKey carries a bound tunnel and its one-connection upstream client on
+// the context of each request the tunnel decrypts. serveOutbound reads them
 // back (#2088).
 type tunnelKey struct{}
 
 type tunnelCtx struct {
-	t        Tunnel
-	upstream *tls.Conn
+	t      Tunnel
+	client *http.Client
 }
 
-func withTunnel(ctx context.Context, t Tunnel, upstream *tls.Conn) context.Context {
-	return context.WithValue(ctx, tunnelKey{}, tunnelCtx{t: t, upstream: upstream})
+func withTunnel(ctx context.Context, t Tunnel, client *http.Client) context.Context {
+	return context.WithValue(ctx, tunnelKey{}, tunnelCtx{t: t, client: client})
 }
 
-func tunnelFrom(ctx context.Context) (Tunnel, *tls.Conn, bool) {
+func tunnelFrom(ctx context.Context) (Tunnel, *http.Client, bool) {
 	v, ok := ctx.Value(tunnelKey{}).(tunnelCtx)
-	return v.t, v.upstream, ok
+	return v.t, v.client, ok
 }
 
 // TunnelFrom reports the intercepted tunnel the request arrived on, when it

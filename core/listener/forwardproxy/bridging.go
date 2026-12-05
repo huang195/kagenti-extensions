@@ -2,7 +2,6 @@ package forwardproxy
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -328,9 +327,9 @@ func (s *Server) bridgeable(authority string) bool {
 
 // bridgedHandler serves one bridged tunnel's decrypted requests through the
 // pipeline. t, when non-nil, is the binding's Tunnel this CONNECT was
-// intercepted with, and upstream its one handshaked upstream connection; both
-// ride the request context for serveOutbound (#2088).
-func (s *Server) bridgedHandler(authority string, tl *tunnelLog, t Tunnel, upstream *tls.Conn) http.Handler {
+// intercepted with, and upstream its one-connection client; both ride the
+// request context for serveOutbound (#2088).
+func (s *Server) bridgedHandler(authority string, tl *tunnelLog, t Tunnel, upstream *http.Client) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !tl.admit() {
 			return

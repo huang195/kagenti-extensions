@@ -828,6 +828,14 @@ func tunnelFrom(ctx context.Context) (Tunnel, *tls.Conn, bool) {
 	return v.t, v.upstream, ok
 }
 
+// TunnelFrom reports the intercepted tunnel the request arrived on, when it
+// arrived on one (#2088). A driver's Binding reads it to apply rules only to
+// its own intercepted connections.
+func TunnelFrom(ctx context.Context) (Tunnel, bool) {
+	t, _, ok := tunnelFrom(ctx)
+	return t, ok
+}
+
 // enableKeepalive turns on TCP keepalive with a 30s probe interval on
 // the underlying *net.TCPConn, if conn unwraps to one. No-op on other
 // connection types (notably *tls.Conn, which doesn't apply on the

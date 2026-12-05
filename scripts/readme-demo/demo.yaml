@@ -1,0 +1,273 @@
+# Storyboard for the cortex README animation.
+#
+# Regenerate the asset after editing:  go run .
+# CI fails if docs/assets/cortex-demo.svg does not match this file.
+#
+# The shell acts follow the README's quick start command for command: install, connect
+# the agent in a new terminal, run it as usual, and watch it in another.
+#
+# Every string in the shell acts is copied from the real source, not paraphrased.
+# The sources are scripts/install.sh (the title and the progress bar); agentop setup,
+# which install.sh execs: cmd/agentop/cli/cmd_setup.go, cmd/agentop/cli/setup_step_*.go and
+# cmd/agentop/checklist; and agentop configure claude-code: cmd/agentop/cli/cmd_claudecode.go.
+# grep a quoted fragment below to find the line it came from, rather than trusting a
+# line number here. Most of these strings interpolate a variable at source, so grep a
+# literal prefix of one rather than the whole rendered line. Configure's lines are
+# cmd_claudecode_characterize_test.go's, with /Users/you as the home directory.
+# If those strings change, change them here too — the demo claims to be cortex.
+#
+# The install act is what a 120-column terminal shows, escapes included: install.sh's
+# title_line and done_line (its title right-aligned to column 78, a 40-cell bar), then
+# setup on a terminal, as setup_e2e_test.go's onScreen sees it with
+# CORTEX_INSTALLER_DREW=1. The colours are checklist.go's dark values — accent
+# 38;2;249;112;102, ok 38;2;110;231;183, faint 38;2;156;163;175 — and install.sh's bar
+# accent, 38;5;167. The download is v0.9.0-rc.3's two darwin/arm64 archives, 15.6 MB.
+# Two things a shell act cannot draw: the bar's percentage and byte count, which count
+# up as it fills, show only once it is full; and the spinner on a running step, which
+# the pause before its ✓ stands in for.
+
+total: 50s
+grid:
+  cols: 120
+  rows: 34
+
+acts:
+  # The one-liner exactly as the README gives it, with no flags: setup asks once,
+  # for everything it will change, so the consent prompt arrives in the middle of the
+  # install with nothing typed but the y. Without --claude-code its closing hint
+  # names cortex exec, not configure; the next act is the README's next step.
+  - name: install
+    kind: shell
+    runtime: 13s
+    steps:
+      - cmd: "curl -fsSL https://www.rossoctl.dev/cortex/install.sh | sh"
+        out:
+          - "  rosso cortex · installer                               v0.9.5 · darwin/arm64"
+          - "  \e[38;5;167m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\e[0m  100%  15.6 MB · sha256 ✓  2.0s"
+          - ""
+          - "  This will:"
+          - "    install  agentop, cortex       \e[38;2;156;163;175m~/.local/bin\e[0m"
+          - "    add      ~/.local/bin to PATH  \e[38;2;156;163;175m~/.zshrc (2 marked lines)\e[0m"
+          - "    write    the cortex config     \e[38;2;156;163;175m~/.cortex/config.yaml\e[0m"
+          - "    run      the cortex proxy      \e[38;2;156;163;175mlaunchd user agent · 127.0.0.1:47600\e[0m"
+          - ""
+          - "  \e[38;2;156;163;175mUndo any time: cortex uninstall\e[0m"
+          - ""
+          - "  Continue? [Y/n] y"
+          - ""
+          - "  \e[38;2;110;231;183m✓\e[0m installed    agentop, cortex → ~/.local/bin                           \e[38;2;156;163;175m0.3s\e[0m"
+          - "  \e[38;2;110;231;183m✓\e[0m PATH         ~/.zshrc                                                 \e[38;2;156;163;175m0.1s\e[0m"
+          - "  \e[38;2;110;231;183m✓\e[0m config       ~/.cortex/config.yaml                                    \e[38;2;156;163;175m0.2s\e[0m"
+          - "  \e[38;2;110;231;183m✓\e[0m started      launchd user agent · healthy on 127.0.0.1:47600          \e[38;2;156;163;175m1.3s\e[0m"
+          - ""
+          - "  \e[38;2;249;112;102m ██████╗ ██████╗ ██████╗ ████████╗███████╗██╗  ██╗\e[0m"
+          - "  \e[38;2;249;112;102m██╔════╝██╔═══██╗██╔══██╗╚══██╔══╝██╔════╝╚██╗██╔╝\e[0m"
+          - "  \e[38;2;249;112;102m██║     ██║   ██║██████╔╝   ██║   █████╗   ╚███╔╝\e[0m"
+          - "  \e[38;2;249;112;102m██║     ██║   ██║██╔══██╗   ██║   ██╔══╝   ██╔██╗\e[0m"
+          - "  \e[38;2;249;112;102m╚██████╗╚██████╔╝██║  ██║   ██║   ███████╗██╔╝ ██╗\e[0m"
+          - "  \e[38;2;249;112;102m ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝  ╚═╝\e[0m"
+          - ""
+          - "    v0.9.5 ready in 1.9s"
+          - ""
+          - "  Open a new terminal, then:"
+          - ""
+          - "    cortex exec -- <cmd>        \e[38;2;156;163;175m# send an agent through Cortex\e[0m"
+          - ""
+          - "  \e[38;2;156;163;175mUndo any time: cortex uninstall\e[0m"
+        # The long pause on the download is the trick that makes an authored
+        # sequence read as a machine doing work rather than a text dump: the bar fills
+        # through it. Setup then prints the whole consent screen at once, and each ✓ as
+        # its step ends; the wait for /healthz is the long one. Each ✓ shows the pause
+        # before it as its time, and "ready in" is their sum.
+        ansi: true
+        bar: 1
+        slow:
+          - 150ms
+          - 2000ms
+          - 250ms
+          - 30ms
+          - 40ms
+          - 40ms
+          - 40ms
+          - 40ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 1200ms
+          - 30ms
+          - 300ms
+          - 100ms
+          - 200ms
+          - 1300ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+
+  # A new terminal, because the PATH edit reaches only new ones — and a new screen,
+  # which is what lets configure's preview fit. The macOS note is printed on every
+  # darwin enable that has something to write, so it stays.
+  - name: connect
+    kind: shell
+    runtime: 7s
+    steps:
+      - cmd: "agentop configure claude-code enable"
+        out:
+          - "Note: on macOS, Go tools (go, gh, helm) trust only the keychain, so unless"
+          - "  macOS trusts Cortex's CA, Cortex passes their HTTPS through unread rather"
+          - "  than breaking them. To have Cortex read them:"
+          - "    security add-trusted-cert -k ~/Library/Keychains/login.keychain-db -p ssl \\"
+          - "      /Users/you/.cortex/ca/ca.crt"
+          - "  (undo: security delete-certificate -c authbridge-tls-bridge-ca \\"
+          - "     ~/Library/Keychains/login.keychain-db)"
+          - ""
+          - "Adds to the \"env\" block of /Users/you/.claude/settings.json:"
+          - "  HTTPS_PROXY=http://127.0.0.1:47600"
+          - "  NODE_EXTRA_CA_CERTS=/Users/you/.cortex/ca/ca.crt"
+          - "  SSL_CERT_FILE=/Users/you/.cortex/ca/bundle.crt"
+          - "  GIT_SSL_CAINFO=/Users/you/.cortex/ca/bundle.crt"
+          - "  REQUESTS_CA_BUNDLE=/Users/you/.cortex/ca/bundle.crt"
+          - "  CURL_CA_BUNDLE=/Users/you/.cortex/ca/bundle.crt"
+          - "Nothing else in the file changes; a copy is kept as /Users/you/.claude/settings.json.bak"
+          - ""
+          - "Apply? [y/N] y"
+          - "Enabled — run `claude` as usual."
+        # Everything up to the prompt prints at once; the pause before the y is the
+        # reader's time to take in what will be written.
+        slow:
+          - 200ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 30ms
+          - 1500ms
+          - 300ms
+
+  # Three Claude Code sessions, one per working directory, each started the way it
+  # always was. These are the same three agentop opens on: it names sessions from
+  # Claude Code metadata, so the reader should recognise them by title.
+  - name: sessions
+    kind: windows
+    runtime: 6s
+    windows:
+      - title: "~/work/api"
+        lines:
+          - "$ claude"
+          - "▸ audit the repo before release"
+          - "  Agent ×5 running in background"
+      - title: "~/work/web"
+        lines:
+          - "$ claude"
+          - "▸ add dark mode toggle"
+          - "  Edit src/pages/Settings.tsx"
+      - title: "~/work/infra"
+        lines:
+          - "$ claude"
+          - "▸ debug the helm chart"
+          - "  Bash helm template ."
+
+  # In another terminal, the command that opens the next act. Nothing else on screen
+  # names it now that setup's closing hint is cortex exec.
+  - name: observe
+    kind: shell
+    runtime: 2s
+    steps:
+      - cmd: "agentop observe"
+
+  # Watch an agent work: the Timeline of a session whose main agent starts five
+  # subagents in parallel, captured as the replay advances. Each beat's `at` is how far
+  # into the recording it is, so the bars grow, subagents hand back one by one, and
+  # tok/s moves, all drawn by the real Timeline pane.
+  - name: timeline
+    kind: tui
+    runtime: 22s
+    beats:
+      - label: sessions
+        at: 1m
+        keys: []
+        hold: 2s
+      - label: spawned
+        keys: ["T"]
+        hold: 1s
+      # About 40s of the recording every half second: fast enough to read as live.
+      - label: run
+        at: 5m
+        frames: 6
+        hold: 3s
+      # Past five minutes the default 5m window would scroll the spawns off; `w`
+      # cycles to all.
+      - label: all
+        at: 5m15s
+        keys: ["w"]
+        hold: 500ms
+      - label: run-all
+        at: 12m30s
+        frames: 10
+        hold: 5s
+      - label: done
+        hold: 500ms
+      # Then into a session's messages: down is the dark-mode session, the newest after
+      # the replay. Each tool call is a row under the exchange that asked for it; G lands
+      # on the last exchange and up on the Bash call above it.
+      - label: sessions-back
+        keys: ["esc", "down"]
+        hold: 1500ms
+      - label: tool-rows
+        keys: ["enter", "G", "up"]
+        hold: 3500ms
+      # Enter on a tool row opens the request that carries its output, with the
+      # cursor on the call and the output open below it.
+      - label: tool-call
+        keys: ["enter"]
+        hold: 2s
+      # Down to the output, which opens below the call off the bottom of the screen.
+      - label: tool-output
+        keys: ["down", "down", "down", "down", "down", "down", "down", "down",
+               "down", "down", "down", "down", "down", "down", "down", "down"]
+        hold: 3s
+
+    # The two idle sessions are invented. The live one is a recorded Claude Code
+    # session, scrubbed to what the timeline reads: see testdata/README.md.
+    fixture:
+      replay:
+        file: testdata/timeline-replay.json.gz
+        id: api-7f3c
+        title: "audit the repo before release"
+      sessions:
+        - id: web-2a91
+          title: "add dark mode toggle"
+          model: claude-opus-5
+          turns:
+            - {messages: 2, tools: 15, input: 1200, cache_read: 0, cache_write: 6400, output: 120, reasoning: 60, prompt_usd: 0.031, output_usd: 0.009}
+            - {messages: 4, tools: 15, input: 600, cache_read: 7600, cache_write: 900, output: 140, reasoning: 70, prompt_usd: 0.012, output_usd: 0.011}
+            - {messages: 6, tools: 15, input: 500, cache_read: 8500, cache_write: 700, output: 260, reasoning: 120, prompt_usd: 0.011, output_usd: 0.020}
+            - {messages: 8, tools: 15, input: 500, cache_read: 9200, cache_write: 800, output: 110, reasoning: 50, prompt_usd: 0.012, output_usd: 0.008}
+            - {messages: 10, tools: 15, input: 700, cache_read: 10000, cache_write: 900, output: 180, reasoning: 90, prompt_usd: 0.014, output_usd: 0.014}
+        - id: infra-55de
+          title: "debug the helm chart"
+          model: claude-sonnet-5
+          turns:
+            - {messages: 4, tools: 15, input: 800, cache_read: 12000, cache_write: 3200, output: 240, reasoning: 132, prompt_usd: 0.012, output_usd: 0.004}

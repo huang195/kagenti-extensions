@@ -1,0 +1,1376 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/rossoctl/cortex/cmd/agentop/apiclient"
+	"github.com/rossoctl/cortex/cmd/agentop/edit"
+	"github.com/rossoctl/cortex/cmd/agentop/tui/table"
+)
+
+// catalogPlugins extracts the plugin slice from a (possibly nil)
+// catalog snapshot so FetchCmd can render templates inline. Nil-safe:
+// if the catalog hasn't loaded yet (--endpoint mode without
+// /v1/plugins, or first-edit-before-poll), the edit just opens
+// without templates rather than blocking.
+func catalogPlugins(c *apiclient.PluginCatalog) []apiclient.PluginCatalogEntry {
+	if c == nil {
+		return nil
+	}
+	return c.Plugins
+}
+
+// handleKey processes every key press. Modal overlays claim it first, in
+// order: the key-help overlay, then the picker panes, then an in-flight
+// pipeline edit, then the search prompt. Only if none of those own the
+// keyboard is the key dispatched based on the active pane.
+func (m *model) handleKey(msg tea.KeyMsg) tea.Cmd {
+	// A sticky flash (a yank, a refusal, an error) stays up until the operator
+	// does something. Any key dismisses it, including one that goes on to do
+	// unrelated work: reading it was the only thing pending, and pressing a key
+	// says they are done. Only the flag is cleared, never m.flash, so timed
+	// messages are unaffected.
+	m.flashSticky = false
+
+	// The search prompt consumes every key while it is open, on every pane — checked first,
+	// before the pickers and the overlays, so a `q`, `?` or `u` in a query is typed rather
+	// than acted on. Nothing below can open while the prompt is: every key that would open
+	// one is a character here.
+	if m.searching {
+		return m.searchKey(msg)
+	}
+	// The rename prompt, like the search prompt, takes every key while it is open. It is drawn
+	// on Sessions only, so a pane change that came from a message rather than a key (the agents
+	// list arriving) closes it, rather than leaving keys going into a box nobody sees.
+	if m.renameID != "" {
+		if m.pane == paneSessions {
+			return m.renameKey(msg)
+		}
+		m.renameID = ""
+	}
+
+	// The help overlay is modal: while it's up, it owns the keyboard so a
+	// stray key can't navigate the pane hidden underneath. Checked before
+	// every other handler, including the picker and edit overlays, so `?`
+	// is genuinely available everywhere.
+	if m.helpVisible {
+		switch msg.String() {
+		case "/":
+			m.openSearch(targetHelp)
+			return nil
+		case "n", "N":
+			m.searchStep(targetHelp, msg.String() == "n")
+			return nil
+		case "?", "esc", "q", "ctrl+c":
+			// `q`/ctrl+c close the overlay rather than quitting agentop:
+			// dismissing a help panel is the overwhelmingly likely intent,
+			// and the overlay itself advertises how to quit.
+			m.helpVisible = false
+			return nil
+		case "g":
+			m.helpVp.GotoTop()
+			return nil
+		case "G":
+			m.helpVp.GotoBottom()
+			return nil
+		}
+		// Everything else goes to the viewport so the reference scrolls:
+		// ↑↓/jk, pgup/pgdn, and the half-page keys the viewport binds by
+		// default. Keys it doesn't recognize are harmlessly ignored, which
+		// preserves the overlay's modality.
+		var cmd tea.Cmd
+		m.helpVp, cmd = m.helpVp.Update(msg)
+		return cmd
+	}
+	// X's confirmation is modal too, and checked before `?` and every pane's keys: it is the one
+	// dialog whose wrong answer cannot be undone, so nothing else may act while it is up.
+	if m.clearConfirm != nil {
+		return m.clearConfirmKey(msg)
+	}
+	// S's picker is modal too, and for the same pane-scoping reason as the column picker: a
+	// message can move the pane under it, and then it is inert rather than eating keys.
+	if m.serverPicker != nil && (m.pane == paneAgents || m.pane == paneSessions) {
+		return m.serverPickerKey(msg)
+	}
+	if m.serverNotice != "" && (m.pane == paneAgents || m.pane == paneSessions) {
+		return m.serverNoticeKey(msg)
+	}
+
+	// Esc while a details search runs drops its answer. Esc again backs out.
+	if msg.String() == "esc" && m.pane == paneEvents && m.detailSearching() {
+		m.cancelDetailSearch()
+		return nil
+	}
+
+	// `/`, n and N search the pane, on every pane. Above the pickers, which handle their own
+	// keys and return. Not over the column picker or an edit, which own their keys.
+	if m.editState.phase == editPhaseDone && !(m.colPicker && m.pane == paneEvents) {
+		switch msg.String() {
+		case "/":
+			m.openSearch(m.pane)
+			return nil
+		case "n", "N":
+			if m.surface(m.pane) != nil {
+				return m.searchStep(m.pane, msg.String() == "n")
+			}
+		}
+	}
+
+	// `?` opens the overlay from any pane, with two exceptions. While a
+	// pipeline edit is in flight that overlay is already modal and owns
+	// y/N/r/Esc, so help would swallow the apply confirmation. While the
+	// search prompt is open `?` is a character the user is typing — a
+	// session ID or host can contain one — and stealing it would make
+	// those values unsearchable.
+	if msg.String() == "?" && m.editState.phase == editPhaseDone && !m.searching {
+		m.helpVisible = true
+		m.syncHelpViewport(true)
+		return nil
+	}
+
+	// The Timeline pane's own keys, ahead of the global ones for the same reason as Usage's
+	// below: its w, arrows and enter mean something else everywhere else.
+	if m.pane == paneTimeline && !m.searching {
+		if cmd, ok := m.timelineKey(msg.String()); ok {
+			return cmd
+		}
+	}
+
+	// The Usage pane owns the keyboard while it is up, except for esc/q which
+	// the shared handling above already routed.
+	if m.pane == paneUsage && !m.searching {
+		switch msg.String() {
+		case "m":
+			// Metric. `t` (for "tokens") named one of the four values rather than
+			// the axis, and every other binding here is the first letter of what it
+			// changes.
+			m.usage.cycleMetric()
+			m.persistUsage()
+			return nil
+		case "w":
+			m.usage.cycleWindow()
+			m.persistUsage()
+			return m.beginFetch()
+		case "o":
+			// Breakdown. NOT `g` for "group": `g` is globally "go to top" (see
+			// goTop below). NOT `b`, which pages up on every other pane: one letter
+			// keeps one meaning wherever the pane allows it.
+			//
+			// Ignored while viewing latency: the aggregator holds no per-label
+			// latency, so there is no per-status or per-model mean to plot. The
+			// footer and the [?] overlay both say so, which is what keeps this from
+			// reading as a broken binding.
+			if m.usage.metric.isLatency() {
+				break
+			}
+			// Inert under an agent or a project scope, which the footer and the [?] overlay both
+			// say. The scope needs group=agent (or group=project) on the wire, so there is no axis left for this key to
+			// move; dropping it here is what keeps it from refetching against an axis the
+			// scoped narrowing would immediately discard.
+			if m.agentScope != "" || m.projectScope != "" {
+				break
+			}
+			// Refetch: the breakdown is a server-side query parameter, not a
+			// client-side filter, so the current snapshot has no series for the
+			// newly selected dimension.
+			m.usage.cycleGroup()
+			m.persistUsage()
+			return m.beginFetch()
+		}
+		// No scope key: the pane `u` was pressed on sets it — Sessions charts every
+		// session, Events and Detail the one being read.
+	}
+
+	// `u` opens the Usage pane. Scope depends on where it was pressed: from the
+	// events timeline it charts the session being read, from the session picker
+	// it charts everything. Suppressed while searching, where `u` is a character
+	// the user is typing — the same reasoning as the `?` overlay above.
+	//
+	// Gated on !m.colPicker as well: this handler sits above the picker block, so
+	// without it `u` reached openUsage while m.colPicker stayed true — View() drew
+	// the picker popup over the Usage pane, paneUsage's own m/w/o bindings went
+	// live underneath it, and `esc` then closed the picker onto Usage instead of the
+	// events timeline the picker was opened from. (`?` above is deliberately NOT
+	// gated: it layers help over the picker without changing panes, and closing it
+	// restores the picker.)
+	if msg.String() == "u" && !m.searching && !m.colPicker && m.editState.phase == editPhaseDone {
+		switch m.pane {
+		case paneEvents, paneDetail:
+			if m.selectedSess != "" {
+				return m.openUsage(m.selectedSess)
+			}
+		case paneSessions:
+			return m.openUsage("")
+		}
+	}
+
+	// `r` names the highlighted session (rename.go). Sessions pane only: elsewhere r already
+	// means reset (events) or refresh (pickers).
+	// colPicker is the Events pane's and can be left set after a message drops to Sessions, so it
+	// does not gate this (as with `/`).
+	if msg.String() == "r" && m.pane == paneSessions && m.editState.phase == editPhaseDone {
+		if m.noRename != "" {
+			m.refuse(m.noRename)
+			return nil
+		}
+		if id := m.selectedSessionID(); id != "" {
+			m.openRename(id)
+		}
+		return nil
+	}
+
+	// `T` opens the Timeline for one session, from the same panes `u` opens Usage from. On
+	// Sessions it is the highlighted row: unlike Usage, a timeline has no all-sessions view.
+	if msg.String() == "T" && !m.searching && !m.colPicker && m.editState.phase == editPhaseDone {
+		switch m.pane {
+		case paneEvents, paneDetail:
+			if m.selectedSess != "" {
+				return m.openTimeline(m.selectedSess)
+			}
+		case paneSessions:
+			if id := m.selectedSessionID(); id != "" {
+				return m.openTimeline(id)
+			}
+		}
+	}
+
+	// The spend drawer's three keys, handled where `u` is and gated the same way: not
+	// while searching (they are characters the user is typing), not under the column
+	// picker, not mid-edit.
+	//
+	// `$` BOTH OPENS AND CLOSES IT, and esc does neither. esc used to close the drawer before
+	// reaching the pane, so with the drawer open, leaving a pane took two presses, and which
+	// press did what depended on whether the drawer was open. The drawer is not modal (it
+	// stays open alongside the table, and `a`/`w` are the only keys it takes), so esc keeps
+	// its one meaning on every pane: go back.
+	//
+	// GLOBAL, unlike every pane binding below, because the strip is global — it draws on
+	// every pane except the two pickers, and a breakdown of it that only opened on one
+	// pane would be a pane's feature wearing the strip's clothes.
+	//
+	// `a` and `w` are live ONLY while the drawer is open. They are ordinary letters, and
+	// claiming them permanently would take them from any future pane binding for the sake of a
+	// surface that is closed most of the time; scoped to the open drawer they are discoverable
+	// from its own hint line and inert otherwise.
+	//
+	// `a`, NOT `g`: `g` is globally "go to top", and the drawer stays open alongside the table,
+	// so it would shadow that motion for most of a session. See cycleSpendAxis.
+	//
+	// `w` IS TAKEN ON paneUsage, whose handler runs above this one and returns — so the drawer
+	// does not open on that pane at all (see spendDrawerHost) and its hint line never advertises
+	// a key that belongs to something else.
+	if !m.searching && !m.colPicker && m.editState.phase == editPhaseDone {
+		switch msg.String() {
+		case "$":
+			return m.toggleSpendDrawer()
+		case "a":
+			if m.spendDrawerVisible() {
+				return m.cycleSpendAxis()
+			}
+		case "w":
+			// The agents pane's window, drawer open or closed; see cycleAgentsWindow.
+			if m.pane == paneAgents {
+				return m.cycleAgentsWindow()
+			}
+			if m.spendDrawerVisible() {
+				return m.cycleSpendWindow()
+			}
+		}
+	}
+
+	// The column picker owns the keyboard while it is up, so ↑↓/space cannot also
+	// move the table cursor underneath it. Checked before pane dispatch for the
+	// same reason the help overlay is.
+	//
+	// Scoped to paneEvents, mirroring the condition that opens it: no KEY can change
+	// panes underneath the picker, but a MESSAGE still can — the sessionsMsg handler
+	// drops to paneSessions when the selected session disappears server-side, which
+	// left this block swallowing enter/j/k over an inert sessions table. Gating on
+	// the pane covers that and any future transition, where clearing the flag in one
+	// handler would only fix today's path.
+	if m.colPicker && m.pane == paneEvents && !m.searching {
+		switch msg.String() {
+		case "q", "ctrl+c":
+			// Quit stays live. A modal that traps the user until they find its exit
+			// is worse than one that closes on the key they already reach for, and
+			// `q` means quit everywhere else in agentop. Falls through to the global
+			// handler rather than being reimplemented here.
+		case "c", "esc", "enter":
+			m.colPicker = false
+			// Persist on close, not on each toggle: a user trying four columns on the
+			// way to the two they want would otherwise produce three writes describing
+			// states they rejected. `q` is not handled here — it falls through to the
+			// global quit above, because quitting is not settling on a selection.
+			Settings.Events.Columns = columnSettingsFrom(m.eventColumns)
+			// The sort rides along on the same save, for the same reason: it is a
+			// deliberate view choice made in this modal, and it would be odd for the
+			// column set to survive a restart while the ordering did not.
+			Settings.Events.SortColumn = string(m.sortCol)
+			Settings.Events.SortDesc = m.sortDesc
+			m.persistSettings()
+			return nil
+		case "up", "k":
+			if m.colCursor > 0 {
+				m.colCursor--
+			}
+			return nil
+		case "down", "j":
+			if m.colCursor < len(eventColumns)-1 {
+				m.colCursor++
+			}
+			return nil
+		case " ":
+			// Toggle. selectedColumns falls back to the defaults when the set is
+			// empty, so turning everything off cannot leave an unrecoverable blank
+			// pane.
+			// Hiding the column the table is SORTED by leaves the sort in place, so the
+			// rows stay ordered by a column that is no longer on screen. Deliberate
+			// rather than overlooked: the operator may well want the ordering without
+			// the column taking up width, and clearing the sort here would make a
+			// visibility toggle silently reorder the whole table. Three things keep it
+			// discoverable — the footer still names the ordering, the picker still lists
+			// the hidden column so the cursor can reach it, and both the `s` cycle and
+			// `r` recover from here.
+			id := eventColumns[m.colCursor].id
+			m.eventColumns[id] = !m.eventColumns[id]
+			// Make that fallback visible in the checkboxes rather than only in the
+			// table. Without this, emptying the selection drew twelve `[ ]` boxes over
+			// a table showing twelve default columns — the one state the fallback
+			// exists to rescue was also the state where the picker misreported what is
+			// on screen, and the `(no room)` markers vanished too since they are gated
+			// on the selection.
+			if !anyColumnSelected(m.eventColumns) {
+				m.eventColumns = defaultColumnSelection()
+			}
+			m.rebuildEventsTable()
+			return nil
+		case "s":
+			// Sort by the column under the cursor (#865). One key cycles all three
+			// states for that column: descending → ascending → chronological.
+			//
+			// Descending FIRST because the question the issue asks — "the events with
+			// the longest duration or highest token cost" — wants the extreme at the
+			// top; ascending is the follow-up, not the opening move.
+			//
+			// Cycling back through "off" on the same key is how the operator recovers
+			// arrival order without a second binding to discover. Pressing `s` on a
+			// DIFFERENT column jumps straight to that column, descending, rather than
+			// inheriting the previous column's direction — a fresh column is a fresh
+			// question.
+			//
+			// `s` is free outside this modal block: the Events hide toggle it once
+			// shadowed was removed in #2019.
+			id := eventColumns[m.colCursor].id
+			switch {
+			case eventColumns[m.colCursor].sortKey == nil:
+				// "#" has no sort key: its order IS arrival order, so sorting by it is
+				// what sorting by nothing already does. Flash rather than silently
+				// ignoring the key, so a modal that swallows everything else does not
+				// read as broken here.
+				m.refuse(string(id) + " is the chronological order")
+			case m.sortCol != id:
+				m.sortCol, m.sortDesc = id, true
+			case m.sortDesc:
+				m.sortDesc = false
+			default:
+				m.sortCol, m.sortDesc = "", false
+			}
+			m.rebuildEventsTable()
+			return nil
+		case "r":
+			m.eventColumns = defaultColumnSelection()
+			// Reset means the default VIEW, which is chronological — the same reasoning
+			// that makes this key restore the default column set.
+			m.sortCol, m.sortDesc = "", false
+			m.rebuildEventsTable()
+			return nil
+		default:
+			// Everything else is swallowed: the popup is modal, so a stray key must
+			// not move the table cursor underneath it.
+			return nil
+		}
+	}
+
+	// `c` opens the column picker from the events timeline. Suppressed while
+	// searching, where `c` is a character being typed — the same reasoning as `?`
+	// and `u`.
+	if msg.String() == "c" && m.pane == paneEvents && !m.searching &&
+		m.editState.phase == editPhaseDone {
+		m.colPicker = true
+		return nil
+	}
+
+	// Picker panes handle their own keys before session-view logic.
+	if m.pane == paneNamespaces {
+		switch msg.String() {
+		case "enter", "right", "l":
+			if cur := m.namespacesTbl.Cursor(); cur < len(m.namespaces) {
+				m.selectedNamespace = m.namespaces[cur].Name
+				m.pane = panePods
+				m.rebuildPodsTable()
+			}
+			return nil
+		case "L":
+			// Capital, because lowercase `l` opens the row here as on every other list.
+			// Skip the cluster entirely and talk to whatever session API
+			// is already listening locally — an existing port-forward, an
+			// in-mesh agentop, or a tunnel from a kubeconfig that can't list
+			// pods. Probes before switching panes so a dead endpoint stays
+			// an error in the picker rather than an empty session view.
+			if m.loading {
+				return nil
+			}
+			m.pickerErr = ""
+			m.loading = true
+			return connectLocalCmd(m.ctx, m.localEndpointOr())
+		case "r":
+			if m.loading {
+				return nil
+			}
+			m.pickerErr = ""
+			m.loading = true
+			return loadAgentsCmd(m.ctx, m.lister)
+		case "q", "esc", "ctrl+c":
+			m.cancel()
+			return tea.Quit
+		}
+		var cmd tea.Cmd
+		m.namespacesTbl, cmd = m.namespacesTbl.Update(msg)
+		return cmd
+	}
+
+	if m.pane == panePods {
+		switch msg.String() {
+		case "enter", "right", "l":
+			pods := m.currentPodsList()
+			if cur := m.podsTbl.Cursor(); cur < len(pods) {
+				if !pods[cur].Ready {
+					m.pickerErr = "pod not Ready"
+					return nil
+				}
+				m.selectedPod = pods[cur].Name
+				// Tear down the previous PF, if any, before starting a new one.
+				if m.activePF != nil {
+					_ = m.activePF.Close()
+					m.activePF = nil
+				}
+				m.pickerErr = ""
+				return startPortForwardCmd(m.ctx, m.portForwarder, m.selectedNamespace, m.selectedPod)
+			}
+			return nil
+		case "r":
+			if m.loading {
+				return nil
+			}
+			m.pickerErr = ""
+			m.loading = true
+			return loadAgentsCmd(m.ctx, m.lister)
+		case "esc":
+			m.pane = paneNamespaces
+			m.pickerErr = ""
+			return nil
+		case "q", "ctrl+c":
+			m.cancel()
+			return tea.Quit
+		}
+		var cmd tea.Cmd
+		m.podsTbl, cmd = m.podsTbl.Update(msg)
+		return cmd
+	}
+
+	// Edit overlay takes over key input while an edit is in flight.
+	if m.editState.phase != editPhaseDone {
+		return m.handleEditKey(msg)
+	}
+
+	switch msg.String() {
+	case "ctrl+c", "q":
+		m.cancel()
+		return tea.Quit
+
+	case "p":
+		m.paused = !m.paused
+		if m.paused {
+			return nil
+		}
+		// Resuming: everything streamed while paused was dropped, so refetch
+		// the watched session's tail rather than let the timeline quietly
+		// stop at the pause point (#1568). snapshotLoadedMsg merges by seq,
+		// so anything the refetch still misses can arrive off the stream
+		// without a duplicate. NOT while paged back: a snapshot ends the
+		// paging window, so this refetch would jump an operator reading an
+		// old page to the tail — [G] does that on purpose, [p] must not.
+		if id := m.watchingSessionID(); id != "" && !m.pagedBack(id) {
+			return m.snapshotCmd(id)
+		}
+		return nil
+
+	case "esc", "left", "h":
+		// Back-out: plugin-detail → pipeline (or catalog if we came from there);
+		// detail → events; events → sessions; pipeline and usage → the
+		// pane that opened them. Sessions is the only top-level pane now, and in
+		// picker mode it backs out further to the Pods picker, tearing down PF +
+		// SSE. It is the ONLY pane that does that — a key-opened surface returning
+		// to its caller must never cost the connection.
+		from := m.pane
+		switch m.pane {
+		case panePluginDetail:
+			// The pipeline is the one pane that opens a plugin, catalog rows included.
+			m.pane = panePipeline
+		case paneAgents:
+			// Leaving WITHOUT touching the scope, which is the difference between this and the
+			// Enter arm below. esc means "back out" on every other pane here, and a key that
+			// silently discarded a scope on the way out would be the one exception.
+			return m.leaveAgentsPane()
+		case paneTimeline:
+			// esc only: the pane binds left/h to its cursor, ahead of this arm.
+			if m.timeline.returnPane != paneNone {
+				m.pane = m.timeline.returnPane
+				m.timeline.returnPane = paneNone
+			} else {
+				m.pane = paneSessions
+			}
+			m.timeline.tickGen++
+			// Back on the events or detail pane, the timeline follows that pane's session
+			// for its tool rows. That session is selectedSess, so it adds no retention.
+			if (m.pane == paneEvents || m.pane == paneDetail) && m.selectedSess != "" {
+				return m.followEventsTimeline()
+			}
+			// Else the timeline's session is a #1542 retention key (watchingSession),
+			// so it must not outlive the pane: left set, it would keep streaming
+			// that session's events for the rest of the run.
+			m.timeline.session = ""
+		case paneUsage:
+			// Return to whichever pane opened it, from usageState's own field —
+			// model.previousPane is shared with other panes.
+			if m.usage.returnPane != paneNone {
+				m.pane = m.usage.returnPane
+				m.usage.returnPane = paneNone
+			} else {
+				m.pane = paneSessions
+			}
+			// End the polling chain on the way out.
+			m.usage.tickGen++
+		case panePipeline:
+			// Back to the pane `P` was pressed on, from the pipeline's OWN field, as
+			// Usage does.
+			//
+			// IT USED TO BE GROUPED WITH paneSessions BELOW, which meant esc here tore
+			// down the port-forward and the SSE stream and dropped the operator at the
+			// pods picker. That was defensible while `tab` made the pipeline a top-level
+			// peer with nowhere above it; now that it is opened by a key from somewhere,
+			// esc has a caller to return to, and "show me the config" must not cost a
+			// connection.
+			if m.pipelineReturnPane != paneNone {
+				m.pane = m.pipelineReturnPane
+				m.pipelineReturnPane = paneNone
+			} else {
+				m.pane = paneSessions
+			}
+			// A plugin opened from here drew into detailDoc and detailVp, which the event
+			// detail pane shares.
+			if m.pane == paneDetail && m.detailEvent != nil {
+				m.showDetail(m.detailRow, false)
+				m.moveDetailCursor(m.detailDoc.cursor)
+			}
+		case paneDetail:
+			m.pane = paneEvents
+		case paneEvents:
+			m.pane = paneSessions
+		case paneSessions:
+			if m.sessionsViaAgents {
+				return m.returnToAgentsPane()
+			}
+			// Picker mode: back to Pods pane, tearing down the current
+			// port-forward + SSE stream. Bypass mode: no-op (parentCtx
+			// is nil; nowhere to go back to).
+			if m.parentCtx != nil {
+				m.backToPodsPane()
+			}
+		}
+		// Back on the events or detail pane from a pane opened over it: the timeline tick
+		// stopped on that pane, so start it again for the tool rows.
+		if from != paneEvents && from != paneDetail && m.timelineChainLive() {
+			return m.resumeTimeline()
+		}
+		return nil
+
+	case "enter", "right", "l":
+		switch m.pane {
+		case paneAgents:
+			// On a sub-row, or a row that cannot open: pick the agent the views are narrowed to,
+			// then LIST ITS SESSIONS. A row that opens toggles instead (below).
+			//
+			// THE SCOPE IS NOT A TOGGLE: Enter on the agent already scoped keeps it, and All agents
+			// (or its All projects sub-row, when it opens) is what clears it. See allAgentsLabel.
+			//
+			// A project sub-row also sets the project scope; every other row clears it, so the
+			// next agent's list is not narrowed to a project of the old one.
+			d, ok := m.selectedAgentRow()
+			if !ok {
+				return nil
+			}
+			// A ROW THAT OPENS IS A TOGGLE, at the reader's request: Enter opens or closes it, and
+			// its All projects sub-row is what lists the agent's sessions. Space was the only way
+			// in, and nobody found it. A row that cannot open still scopes, or it would be inert.
+			if d.kind == agentRowHeading || (d.kind == agentRowAgent && m.agentRowExpandable(d.agent)) {
+				cmd, _ := m.toggleAgentRow()
+				return cmd
+			}
+			m.agentScope, m.projectScope = d.agent, ""
+			switch d.kind {
+			case agentRowProject:
+				m.projectScope = d.project
+			case agentRowProjectOther:
+				m.projectScope = otherProjects
+			}
+			// SESSIONS, NOT THE PANE `A` WAS PRESSED ON. This used to share esc's exit and return
+			// there, and from a session's events that hid the pick: the events pane shows one
+			// session whatever the scope, so the reader landed back in the session they were
+			// reading — under a title naming an agent it might not belong to. esc keeps that exit;
+			// it changes nothing, so going back is all it can mean. previousPane is spent as
+			// leaveAgentsPane spends it, since other panes share the field. The spend band and
+			// drawer restart under the new scope, so no figure from the old one stays on screen
+			// beneath it. esc on that list comes back here.
+			m.pane = paneSessions
+			m.previousPane = paneNone
+			m.sessionsViaAgents = true
+			m.rebuildSessionsTable()
+			return m.startSpendPolling()
+		case paneSessions:
+			// A pick from the list replaces any event the Timeline asked to land on.
+			m.revealSeq, m.revealSess = 0, ""
+			id := m.selectedSessionID()
+			if id == "" {
+				return nil
+			}
+			live := make(map[string]bool, len(m.sessions))
+			for _, s := range m.sessions {
+				live[s.ID] = true
+			}
+
+			// The one and only place cached events are released.
+			//
+			// Picking a different session in the picker is the sole reliable
+			// signal that the previous session's events have stopped being what
+			// the user is looking at. A proxy restart, or any gap in
+			// /v1/sessions, is not that signal — treating it as one is #870.
+			//
+			// Released only for sessions the server still LISTS: those are
+			// recoverable, because snapshotCmd can fetch them again. A
+			// cached-only session is kept — agentop's copy is the only copy, so
+			// dropping it would be the same unrecoverable loss this PR exists to
+			// stop. After a restart every previously-visited session is
+			// cached-only, so opening one must not destroy the rest.
+			//
+			// The honest consequence: cached-only sessions are never released
+			// while agentop runs, so the cache grows by one entry per restart the
+			// user visited a session across. There is no per-session event cap
+			// anymore, so the cost of one entry is whatever its interned
+			// snapshot cost — a 23.5MB document decoded to 2.31MB retained on
+			// the benchmark in apiclient/snapshot.go. A few visited sessions is
+			// megabytes; a long debugging afternoon across many restarts can be
+			// more — worth it, given the alternative is deleting the only copy
+			// of what someone is reading.
+			if id != m.selectedSess {
+				for cached := range m.events {
+					if cached != id && live[cached] {
+						delete(m.events, cached)
+						// contextRun is deliberately NOT deleted, unlike the two
+						// below. This releases a still-listed session's events for
+						// memory — a storage decision, not news about the session —
+						// and the gauge's figure is one int. Dropping it would turn a
+						// live session's context into a dash; sessionContextFor
+						// re-folds whatever is left on top of the figure it kept.
+						//
+						// Same reason as the wholesale reset in backToPodsPane: the
+						// count belongs to the events it describes.
+						delete(m.olderNotFetched, cached)
+						// And so does the paging window. Left behind, it described a
+						// window that no longer existed: a page still in flight would
+						// land on a session with no events, resurrect it, and leave
+						// pageSizes describing pages that were never there.
+						delete(m.paging, cached)
+					}
+				}
+				// Clear only on an actual session change, so
+				// re-entering the same session keeps the pin.
+				m.selectedEventKey = eventKey{}
+				// And the events and message-detail searches, for the same reason: they were
+				// typed for that session's events, and re-entering it keeps them.
+				delete(m.search, paneEvents)
+				delete(m.search, paneDetail)
+				m.resetDetailSearch()
+			}
+			m.selectedSess = id
+			m.pane = paneEvents
+			m.rebuildEventsTable()
+			if !live[id] {
+				// Cached-only: there is no server-side session to snapshot, so the
+				// fetch would 404 and flash an error over the very events this
+				// change preserved. Its timeline would 404 too: start only the
+				// chain, which fetches once the proxy lists the session again.
+				return m.followEventsTimeline()
+			}
+			follow := m.followEventsTimeline()
+			// Snapshot in case the stream hasn't yet delivered history.
+			return tea.Batch(m.snapshotCmd(id), follow)
+		case paneDetail:
+			// Enter is the only fold key, so → and l stay as they were: nothing.
+			if msg.String() == "enter" {
+				m.toggleDetailFold()
+			}
+			return nil
+		case paneEvents:
+			// Enter on a subagent block's header collapses/expands it, the tree
+			// convention; on a message it stays the detail drill-down. One key,
+			// the row decides — same as the pickers.
+			if m.onOlderRow() {
+				return m.loadOlderFromRow()
+			}
+			if m.toggleSubagentBlock() {
+				return nil
+			}
+			er, ok := m.selectedEventRow()
+			if !ok {
+				return nil
+			}
+			num := m.shownNum()
+			// A tool row opens the exchange that holds its call and its output (#1795).
+			m.detailAim = nil
+			if t := er.tool; t != nil {
+				var inRequest bool
+				if er, num, inRequest, ok = m.toolTarget(t); !ok {
+					return nil
+				}
+				if t.ID != "" {
+					m.detailAim = &toolAim{id: t.ID, pos: t.Pos, inRequest: inRequest}
+				}
+			}
+			// Render from the summary immediately, then fill the message bodies in
+			// when they arrive — the timeline no longer carries them. See
+			// fetchDetailEventCmd for why this is not a blocking spinner.
+			// A details match opens on its highlight: the detail search gets the same query.
+			if q := m.search[paneEvents]; m.searchDetails && q != "" && m.search[paneDetail] != q {
+				m.clearFoldQueries()
+				m.search[paneDetail] = q
+			}
+			er.raw, _ = m.heldRaw(er.event)
+			if er.resp != nil {
+				er.respRaw, _ = m.heldRaw(er.resp)
+			}
+			m.detailNum = num
+			m.showDetail(er, true)
+			m.pane = paneDetail
+			if cmd := m.fetchDetailHalves(er); cmd != nil {
+				return cmd
+			}
+			m.openRawMatch()
+			m.revealDetailMatch()
+			return nil
+		case panePipeline:
+			p := m.selectedPlugin()
+			if p == nil {
+				return nil
+			}
+			m.previousPane = panePipeline
+			m.showPluginDetail(p, true)
+			m.pane = panePluginDetail
+			if p.Direction == "" {
+				return nil // an available row is not in the chain: no counters to refresh
+			}
+			// Fetch immediately rather than waiting for the next refresh tick:
+			// opening the pane is exactly when someone wants current counters.
+			return m.loadPipelineCmd()
+		}
+		return nil
+
+	case "tab":
+		// The detail page's two sections (#1681): Tab is bound nowhere else, and ← already
+		// means back.
+		if m.pane == paneDetail {
+			m.jumpDetailSection()
+		}
+		return nil
+
+	case "y":
+		if m.pane != paneDetail || m.detailEvent == nil {
+			return nil
+		}
+		half := m.detailHalf()
+		if half == nil {
+			// The section's own note says why the half is missing, and what to do.
+			lost := rowLost(m.detailRow, nil, 0, m.lostRef(m.events[m.selectedSess]))
+			m.refuse("nothing to yank: " + missingNote(m.detailRow, sectionOf(m.detailCursorPath), lost))
+			return nil
+		}
+		if m.noYank != "" {
+			m.refuse(m.noYank)
+			return nil
+		}
+		path, err := yankEventToFile(half)
+		if err != nil {
+			// Sticky, like the success case: checkYankDir's message names the
+			// directory and the chmod that fixes it, which is useless if it
+			// disappears after three seconds while the success path persists.
+			m.fail("yank failed: " + err.Error())
+		} else {
+			// Say so when the bodies are not in the file. `y` exists to hand an
+			// event to somebody for debugging, and a body-less event that LOOKS
+			// complete is the kind of surprise that wastes an afternoon — the
+			// timeline is projected now, so the messages arrive a moment after the
+			// row does, and not at all if that fetch failed.
+			note := ""
+			if m.detailIsProjected() {
+				note = "  (message bodies not loaded yet — re-yank in a moment)"
+			}
+			m.setStickyFlash("yanked → " + path + note)
+		}
+		return nil
+
+	case "e":
+		if m.pane != panePipeline {
+			return nil
+		}
+		// Two targets can back an edit — this machine's config file, or a
+		// pod's ConfigMap via the picker. pipelineStore says which, if either;
+		// a nil store is the only case there is nothing to edit.
+		store, statusURL := m.pipelineStore()
+		if store == nil {
+			// Name what is missing and how to get it. The old text said
+			// "requires the picker (no --endpoint)", which described neither:
+			// a bare `agentop` that auto-connected to a local Cortex passes no
+			// --endpoint at all, so it accused the operator of a flag they had
+			// not used and omitted the one that would have helped.
+			m.refuse("no pipeline to edit here — run `cortex observe --kubernetes` to pick a pod, or point cortex at a Cortex running on this machine")
+			return nil
+		}
+		if m.editState.phase != editPhaseDone {
+			return nil // already editing
+		}
+		gen := m.editState.generation + 1
+		m.editState = editState{phase: editPhaseFetching, generation: gen, store: store, statusURL: statusURL}
+		return withGen(gen, edit.FetchCmd(m.ctx, store, m.client, catalogPlugins(m.catalog)))
+
+	case "g":
+		m.goTop()
+		return nil
+
+	case "G":
+		m.goBottom()
+		// On a paged-back timeline the bottom is the live tail, so `G` goes back to it:
+		// one key for "the newest end", where there used to be `G` and `t`.
+		if m.pane == paneEvents && m.pagedBack(m.selectedSess) {
+			return m.returnToTail()
+		}
+		return nil
+
+	case "pgup", "pgdown", "pgdn", "b", "f":
+		// Page the active pane. Sessions can hold up to session.max_events
+		// (500) rows, so one-row-at-a-time nav isn't enough. b/f (less/vim
+		// style) work on any keyboard; PgUp/PgDn map to fn+↑/fn+↓ on Mac
+		// laptops. Explicit here (rather than the table component's own
+		// binding) so all of them share a one-row overlap for context and the
+		// detail viewport pages too.
+		return m.pageActivePane(msg)
+
+	case "x":
+		// Erase the row under the cursor, after a confirmation: the highlighted session on the
+		// sessions pane, every session of the highlighted agent on the agents pane — on All agents,
+		// everything (openClearConfirm). There is no second key for "everything": one key with
+		// the row deciding is one fewer Shift slip on a key that cannot be undone. Off the footer;
+		// the `?` overlay names it.
+		if m.client == nil {
+			return nil
+		}
+		switch m.pane {
+		case paneSessions:
+			return m.openSessionErase()
+		case paneAgents:
+			return m.openAgentErase()
+		}
+		return nil
+
+	case "R":
+		// Stop recording the highlighted session and erase it (#1923, mid-session), after x's
+		// confirmation. Sessions pane only: an agent's or everything's recording is the agent's
+		// launch setting (agentop launch --no-record), not a key. Off the footer; the `?` overlay
+		// names it.
+		if m.client == nil || m.pane != paneSessions {
+			return nil
+		}
+		return m.openSessionStopRecording()
+
+	case "P":
+		// Open the pipeline. `P` REPLACED `tab` HERE, and took the letter off the
+		// plugin catalog (now `C`) to do it.
+		//
+		// `P` because the house rule is the first letter of the thing, and the only
+		// other spelling of it — lowercase `p` — pauses the stream, is printed in
+		// two footers, and has no replacement worth the trade: `space` and `d` are
+		// bubbles' page-down and half-page-down, and every free letter is a worse
+		// pause mnemonic than `p` is a pipeline one. The plugin catalog, once its own
+		// pane under `C`, is the pane's second section: plugins available but not run.
+		//
+		// The allowlist is the same three panes `u` opens Usage from, deliberately:
+		// two top-level surfaces reached from the same places is a rule an operator
+		// can hold, whereas two overlapping sets is a lookup. It also keeps the
+		// pipeline out of the nested-overlay case (opened from Usage) where the pane
+		// to return to is ambiguous.
+		//
+		// The panes match; the CONDITIONS do not, and the difference is deliberate.
+		// `u` additionally requires a selected session on Events/Detail, because its
+		// charts are scoped to that session and there is nothing to chart without
+		// one. The pipeline is the proxy's plugin chain — the same on every session —
+		// so it needs no session and asks for none.
+		//
+		// DO NOT MOVE THIS UP BESIDE `u` ON THE STRENGTH OF THAT SYMMETRY. `u`, `$`,
+		// `c` and `?` sit ABOVE the modal blocks and each carries explicit
+		// `!m.searching && !m.colPicker && m.editState.phase == editPhaseDone` guards
+		// to compensate. `P` carries none, and does not need to, because it sits
+		// BELOW all three: the column picker ends in `default: return nil`, the search
+		// prompt returns unconditionally after feeding the input, and an in-flight edit
+		// returns via handleEditKey. The safety here is POSITIONAL. Hoisting the
+		// key above those blocks without adopting the guards would make `P` change
+		// panes under a modal popup and swallow a `P` someone was typing into the
+		// search — silently, since nothing in the type system notices.
+		if m.client == nil {
+			return nil
+		}
+		switch m.pane {
+		case paneSessions, paneEvents, paneDetail:
+		default:
+			return nil
+		}
+		m.pipelineReturnPane = m.pane
+		m.pane = panePipeline
+		// The composition is fetched eagerly in Init, so this normally has rows to
+		// build from already; rebuild rather than refetch. A nil pipeline renders
+		// "(loading pipeline…)" and rebuildPipelineTable is a no-op on it.
+		m.rebuildPipelineTable()
+		// The available-plugin rows come from /v1/plugins, fetched on every open so a
+		// rebuilt binary's plugins show without a refresh key.
+		return m.loadCatalogCmd()
+
+	case "S":
+		// Choose where the highlighted agent's new sessions go, or move the highlighted session.
+		// Capital, for the reason `A` and `P` are: lowercase `s` hides skip rows on every pane.
+		// AGENTS rows are agents; SESSIONS rows are sessions, and a session move is the user's
+		// explicit instruction — the one thing that moves a running conversation.
+		switch m.pane {
+		case paneAgents:
+			return m.openServerPicker()
+		case paneSessions:
+			return m.openSessionServerPicker()
+		}
+		return nil
+
+	case "A":
+		// Open the per-agent cost breakdown.
+		//
+		// `A` CAPITALISED, for the reason `P` is: lowercase `a` is the spend drawer's axis
+		// cycle. Available anywhere past the pickers, since it needs a connection.
+		//
+		// ALWAYS REFETCHED, never opened from cached rows: how many agents have been seen changes
+		// while agentop runs. The reply enters the pane.
+		if m.client == nil {
+			return nil
+		}
+		switch m.pane {
+		case paneNamespaces, panePods:
+			return nil
+		}
+		// On the pane itself it is a refresh, leaving the pane's caller and place as they are.
+		if m.pane == paneAgents {
+			return m.fetchAgentRowsCmd(agentsOpenNever, paneNone)
+		}
+		// THE CALLER IS RESOLVED HERE, AT PRESS TIME, and carried on the message: by the time the
+		// reply lands the reader may have navigated elsewhere.
+		return m.fetchAgentRowsCmd(agentsOpenOnPress, m.pane)
+
+		// Dispatch j/k/up/down to the active component's Update.
+	}
+
+	// Fall through: let the active pane's component handle it.
+	switch m.pane {
+	case paneSessions:
+		var cmd tea.Cmd
+		m.sessionsTbl, cmd = m.sessionsTbl.Update(msg)
+		return cmd
+	case paneEvents:
+		var cmd tea.Cmd
+		// The operator moved the cursor: an event the Timeline asked to land on no longer applies.
+		m.revealSeq, m.revealSess = 0, ""
+		m.eventsTbl, cmd = m.eventsTbl.Update(msg)
+		m.selectedEventKey = m.selectedPinKey()
+		return cmd
+	case paneDetail:
+		m.detailCursorKey(msg.String())
+		return nil
+	case panePluginDetail:
+		var cmd tea.Cmd
+		m.detailVp, cmd = m.detailVp.Update(msg)
+		return cmd
+	case panePipeline:
+		prev := m.pipelineTbl.Cursor()
+		var cmd tea.Cmd
+		m.pipelineTbl, cmd = m.pipelineTbl.Update(msg)
+		// Skip over the divider row when navigating: one more step in the direction
+		// of travel.
+		if isDividerRow(m.pipelineTbl.Rows(), m.pipelineTbl.Cursor()) {
+			if m.pipelineTbl.Cursor() > prev {
+				m.pipelineTbl.MoveDown(1)
+			} else {
+				m.pipelineTbl.MoveUp(1)
+			}
+		}
+		return cmd
+	case paneAgents:
+		// Without this arm the pane's navigation keys fell off the end of the switch and
+		// returned nil, while its footer printed "[↑↓] nav" and the help overlay listed
+		// "↑↓ / jk  navigate" — an advertised key that does nothing. The table is built
+		// WithFocused(true), so it drew a selection highlight on a cursor nothing could move.
+		//
+		// NO `r` BRANCH: the rows are refetched by every `A` press, which is why the footer
+		// advertises no refresh key either. NO SPACE BRANCH: Enter opens and closes a row, and
+		// esc backs out, so space is the table's page-down here as everywhere else.
+		var cmd tea.Cmd
+		m.agentsTbl, cmd = m.agentsTbl.Update(msg)
+		return cmd
+	}
+	return nil
+}
+
+// goTop and goBottom place the cursor through setCursorVisible, which carries the
+// empty-table guard and clamps, so goBottom does not need the row count.
+func (m *model) goTop() {
+	switch m.pane {
+	case paneSessions:
+		setCursorVisible(&m.sessionsTbl, 0)
+	case paneEvents:
+		setCursorVisible(&m.eventsTbl, 0)
+		m.selectedEventKey = m.selectedPinKey()
+		// `g` is an explicit "take me to the oldest end", so it also becomes where
+		// the next session opens — see EventSettings.OpenAtOldest.
+		m.setOpenAtOldest(true)
+	case panePipeline:
+		setCursorVisible(&m.pipelineTbl, 0)
+	case paneDetail:
+		m.detailCursorKey("g")
+	case panePluginDetail:
+		m.detailVp.GotoTop()
+	}
+}
+
+func (m *model) goBottom() {
+	switch m.pane {
+	case paneSessions:
+		setCursorVisible(&m.sessionsTbl, len(m.sessionsTbl.Rows())-1)
+	case paneEvents:
+		setCursorVisible(&m.eventsTbl, len(m.eventsTbl.Rows())-1)
+		m.selectedEventKey = m.selectedPinKey()
+		// The mirror of `g` above: back to the tail, and that is where the next
+		// session opens.
+		m.setOpenAtOldest(false)
+	case panePipeline:
+		setCursorVisible(&m.pipelineTbl, len(m.pipelineTbl.Rows())-1)
+	case paneDetail:
+		m.detailCursorKey("G")
+	case panePluginDetail:
+		m.detailVp.GotoBottom()
+	}
+}
+
+// pageActivePane moves the active pane by one page. Tables move the cursor by
+// (visible height − 1) rows — one row of overlap keeps context across the
+// jump — clamped to the row range by table.MoveUp/MoveDown. The detail/
+// plugin-detail viewport delegates to its built-in page scrolling. Picker
+// panes (namespaces/pods) never reach here; they return early in handleKey
+// and page via their own component's binding.
+func (m *model) pageActivePane(msg tea.KeyMsg) tea.Cmd {
+	up := msg.String() == "pgup" || msg.String() == "b"
+	page := func(t *table.Model) {
+		n := t.Height() - 1
+		if n < 1 {
+			n = 1
+		}
+		if up {
+			t.MoveUp(n)
+		} else {
+			t.MoveDown(n)
+		}
+	}
+	switch m.pane {
+	case paneEvents:
+		page(&m.eventsTbl)
+		m.selectedEventKey = m.selectedPinKey()
+	case paneSessions:
+		page(&m.sessionsTbl)
+	case panePipeline:
+		page(&m.pipelineTbl)
+	case paneDetail:
+		m.detailCursorKey(msg.String())
+	case panePluginDetail:
+		var cmd tea.Cmd
+		m.detailVp, cmd = m.detailVp.Update(msg)
+		return cmd
+	}
+	return nil
+}
+
+// notify shows s in the footer. A sticky note stays until the next keypress, and
+// anything else lasts flashDuration; a sticky refusal or error stays until both
+// have passed. The latest notice replaces the one before it.
+func (m *model) notify(s string, tone flashTone, sticky bool) {
+	m.flash = s
+	m.flashTone = tone
+	m.flashSticky = sticky
+	m.flashUntil = time.Now().Add(flashDuration)
+	if sticky && tone == toneNote {
+		m.flashUntil = time.Time{}
+	}
+}
+
+// setFlash shows a note for flashDuration.
+func (m *model) setFlash(s string) { m.notify(s, toneNote, false) }
+
+// refuse says why a key did nothing, until the next keypress (see notify).
+func (m *model) refuse(s string) { m.notify(s, toneRefusal, true) }
+
+// fail reports a failed action until the next keypress (see notify).
+func (m *model) fail(s string) { m.notify(s, toneError, true) }
+
+// persistSettings hands the current Settings to the save hook, if one is wired.
+//
+// Failure is reported once through the footer flash and then dropped. Three
+// constraints shape that: bubbletea owns the terminal via WithAltScreen, so
+// writing to stderr here would corrupt the frame; the user cannot fix a read-only
+// $HOME from inside the TUI, so an error that blocks or repeats is noise; and a
+// preference that failed to save costs them one re-toggle next launch. Silence was
+// the alternative, and it would leave a read-only home failing invisibly forever —
+// the flash mechanism already exists for exactly this class of non-fatal problem.
+//
+// Never retries: a full disk would turn a retry loop into a redraw storm.
+func (m *model) persistSettings() {
+	if m.save == nil {
+		return
+	}
+	if err := m.save(Settings); err != nil {
+		// Timed, because most view changes save again.
+		m.notify("could not save settings: "+err.Error(), toneError, false)
+	}
+}
+
+// persistUsage records the usage pane's view, then saves.
+//
+// Its own helper rather than three copies of the two lines: [m], [w] and [o] each
+// change one of the three, and all three belong in the file together — a reader
+// returning to the pane expects the view they left, not two thirds of it.
+func (m *model) persistUsage() {
+	Settings.Usage = captureUsage(m.usage.metric, m.usage.windowIdx, m.usage.group)
+	m.persistSettings()
+}
+
+func (m *model) persistTimeline() {
+	Settings.Timeline = captureTimeline(m.timeline.windowIdx)
+	m.persistSettings()
+}
+
+// setStickyFlash shows a note until the next keypress. For yank, where the
+// whole point is giving the operator time to read or copy a path: three seconds
+// is not enough to transcribe a filename.
+//
+// notify clears the deadline a previous timed flash may have left in the
+// future. Once a keypress clears flashSticky, footerView falls back to the
+// time.Now().Before(flashUntil) arm, so a stale deadline would keep the yanked
+// path on screen after the keypress.
+func (m *model) setStickyFlash(s string) { m.notify(s, toneNote, true) }
+
+// helpView renders the keybinding hint line for the current pane. Short
+// enough to fit on a single row at 80 cols.
+//
+// ONLY THE KEYS THAT ACT ON THIS PANE (#2019). General keys a user guesses or
+// looks up once — ↑↓/jk, p pause, P plugins — are in the ? help only, and still work.
+func (m *model) helpView() string {
+	if m.searching {
+		if m.searchPane == paneEvents {
+			return "type to search · [tab] details · [enter] done · [esc] cancel"
+		}
+		return "type to search · [enter] done · [esc] cancel"
+	}
+	switch m.pane {
+	case paneNamespaces:
+		return "[↵] open  [L] " + shortHost(m.localEndpointOr()) +
+			"  [r] reload  " + m.searchHints(m.pane) + "  [?] keys  [q] quit"
+	case panePods:
+		return "[↵] connect  [Esc] back  [r] reload  " + m.searchHints(m.pane) + "  [?] keys  [q] quit"
+	case paneSessions:
+		// THE PER-SESSION SCOPE IS NOT SAID HERE. It was, as a leading notice; then the pane's
+		// title carried it as " · lifetime totals"; now neither does. See paneView's sessions
+		// case for why the note was dropped rather than reworded — "lifetime" named a span this
+		// table does not have, and named the shortest one on screen when it named any.
+		//
+		// A notice here would have been the wrong place for it regardless: fitHintLine drops
+		// whole hints from the FRONT, so anything added here is paid for by the hints ahead of
+		// it — and the two keys that reach cost, [u] and [$], were deliberately placed to
+		// survive an 80-column cut. Spending them to explain a cost column is a bad trade at
+		// any width. The [?] overlay is the surface that cannot run out of room.
+		// [$] spend BESIDE [u] usage, because the footer is where a key gets discovered. It was
+		// documented in the [?] overlay and in the README's own footer sample and was missing
+		// from the line those two describe — so the drawer existed only for a reader who went
+		// looking for it. Placed after [u] so fitHintLine, which drops from the front, gives up
+		// the navigation keys before either of the two that reach cost.
+		// [P] plugins and [p] pause are not here (#2019): the ? help lists both. The hint
+		// was "plugins" while the pane titles itself "pipeline" (#1212); the help keeps
+		// the precise wording.
+		// [A] agents is absent for width: with one agent —
+		// the common case — the breakdown is a single row. The [?] overlay names it. esc names
+		// the picker instead when this list was reached through it.
+		search := m.searchHints(m.pane)
+		if m.sessionsViaAgents {
+			return "[↵] drill  [u] usage  [$] spend  " + search + "  [esc] agents  [?] keys  [q] quit"
+		}
+		if m.parentCtx != nil {
+			return "[↵] drill  [u] usage  [$] spend  " + search + "  [esc] pods  [?] keys  [q] quit"
+		}
+		return "[↵] drill  [u] usage  [$] spend  " + search + "  [?] keys  [q] quit"
+	case paneEvents:
+		// Ordered by what must survive truncation, not by how the keys group. The
+		// footer runs 135 columns and an 80-column terminal cuts the tail, so
+		// anything after the cut is invisible — [?] keys and [q] quit were both
+		// past it, which is the pair a stuck user reaches for. They now sit at the
+		// end, and the escapable/discoverable keys ahead of them, with the
+		// specialised ones first to be lost.
+		// [b/f] stays: unlike ↑↓, it is not a key a user guesses.
+		base := "[b/f] page  [↵] detail  [c] columns  [u] usage  " +
+			m.searchHints(m.pane) + "  [esc] back"
+
+		// Notices go BEFORE the essential hints, not after.
+		//
+		// fitHintLine drops from the front, so anything appended past "[q] quit"
+		// outlives it — at width 40 the footer read "… · → 1 more column ([c] to
+		// choose)" with no way to quit or reach help. A notice is worth less than
+		// the keys that let a user act on it.
+		// The older-events row is the timeline's first row, off the screen at the tail.
+		if n := m.olderNotFetched[m.selectedSess]; n > 0 {
+			base = fmt.Sprintf("%s  ·  %d older (▲ at top)", base, n)
+		}
+		// Paging backward suspends this session's live appends, and dropping a page at
+		// the cap means the timeline no longer reaches the present. Both are states the
+		// operator did not ask for explicitly and cannot otherwise see — a timeline that
+		// silently stopped updating is the same class of lie as one that silently
+		// omitted its beginning.
+		if st := m.paging[m.selectedSess]; st != nil {
+			note := "paged back, live paused ([G] for tail)"
+			if st.droppedNewer {
+				note = "paged back, newer dropped ([G] for tail)"
+			}
+			base = fmt.Sprintf("%s  ·  %s", base, note)
+		}
+		// Columns that did not fit — the whole reason issue #866 was filed: HOST was
+		// declared but never visible, and nothing said the table had been clipped.
+		if m.eventColsDropped > 0 {
+			base = fmt.Sprintf("%s  ·  → %d more column%s ([c] to choose)",
+				base, m.eventColsDropped, plural(m.eventColsDropped))
+		}
+		return base + "  [?] keys  [q] quit"
+	case paneDetail:
+		other, half := "response", "request"
+		if sectionOf(m.detailCursorPath) == "response" {
+			other, half = "request", "response"
+		}
+		yank := "  [y] yank " + half
+		if m.detailHalf() == nil {
+			yank = "" // y has nothing to write in a missing half
+		}
+		return "[↵] fold  [tab] " + other + yank + "  [u] usage  " +
+			m.searchHints(m.pane) + "  [esc] back  [?] keys  [q] quit"
+	case panePipeline:
+		// ONE SPELLING NOW, where there used to be two. The picker/bypass split
+		// existed only because esc meant different things in the two modes — "back
+		// to pods" with a parent context, nothing without one. esc now returns to
+		// whichever pane opened this one in both modes, so there is nothing left for
+		// the branch to say differently.
+		base := "[↵] plugin detail  [e] edit  [esc] back"
+		// Surface a count of plugins with unmet dependencies so a single "✗" in the
+		// DEPS column doesn't get lost in a long list. Before the essential hints,
+		// for the reason given in the paneEvents case: fitHintLine drops from the
+		// front, so a notice appended past "[q] quit" outlives it.
+		if n := m.unmetDepsCount(); n > 0 {
+			base = fmt.Sprintf("%s  ·  %d plugin%s with unmet deps",
+				base, n, plural(n))
+		}
+		return base + "  " + m.searchHints(m.pane) + "  [?] keys  [q] quit"
+	case panePluginDetail:
+		return m.searchHints(m.pane) + "  [esc] back  [?] keys  [q] quit"
+	case paneTimeline:
+		_, _, _, win := m.timelineRange()
+		return "[w] " + timelineWindows[win].label + "  [←→] moment  [enter] events  " + m.searchHints(m.pane) + "  [esc] back  [?] keys  [q] quit"
+	case paneUsage:
+		// [o] is omitted under latency rather than shown as a no-op: a footer that
+		// advertises an inert key is worse than a shorter footer.
+		breakdownHint := "  [o] breakdown"
+		// Omitted under an agent or a project scope for the same reason as under latency: the scope has taken
+		// the wire axis, so there is no second one to break down by, and a footer that advertises
+		// an inert key is worse than a shorter footer.
+		if m.agentScope != "" || m.projectScope != "" {
+			breakdownHint = ""
+		}
+		if m.usage.metric.isLatency() {
+			breakdownHint = ""
+		}
+		// No [r]: the pane polls every 20s on its own, so a manual refresh key
+		// bought nothing but a line of footer.
+		usageWindow, _ := m.usage.window()
+		return "[m] metric  [w] " + formatWindowLabel(usageWindow) + breakdownHint +
+			"  " + m.searchHints(m.pane) + "  [esc] back  [?] keys  [q] quit"
+	case paneAgents:
+		// [↵] LABELLED BY WHAT IT WILL SHOW: the highlighted agent, or every agent on the All
+		// agents row.
+		//
+		// STILL NO [r]: the rows are refetched by every `A` press, so a refresh key would
+		// duplicate the way in, and advertising it would be the inert-key problem the usage
+		// pane's breakdownHint above avoids.
+		enterHint := "  [↵] scope to this agent"
+		if d, ok := m.selectedAgentRow(); ok {
+			switch {
+			case d.kind == agentRowProject || d.kind == agentRowProjectOther:
+				enterHint = "  [↵] scope to this project"
+			case d.kind == agentRowHeading:
+				enterHint = "  [↵] close"
+			case d.kind == agentRowAgent && m.agentRowExpandable(d.agent):
+				enterHint = "  [↵] projects"
+			case d.agent == "":
+				enterHint = "  [↵] all agents"
+			}
+		}
+		// The full project label at the head: the cell may show only a tail.
+		head := ""
+		if d, ok := m.selectedAgentRow(); ok && d.kind == agentRowProject {
+			head = sanitizeLabel(d.project)
+		}
+		escHint := "  [esc] back"
+		if m.agentsAboveSessions {
+			escHint = ""
+			if m.parentCtx != nil {
+				escHint = "  [esc] pods"
+			}
+		}
+		// [S] only on a row where it opens, so the footer never advertises a key that would only
+		// say why not. After esc, so fitHintLine — which drops from the front — gives up [↵] first.
+		serverHint := ""
+		if m.serverKeyOffered() {
+			serverHint = "  [S] server"
+		}
+		// [$] SPEND, for the same reason the sessions footer carries it: the footer is where a
+		// key gets discovered. The drawer here breaks down the row under the cursor.
+		spendHint := "  [$] spend"
+		// [w] the pane's window, which the title names; see cycleAgentsWindow.
+		return strings.TrimPrefix(head+enterHint, "  ") + escHint + serverHint + "  [w] " + m.agentsWindowLabel() + spendHint + "  " + m.searchHints(m.pane) + "  [?] keys  [q] quit"
+	}
+	return "[?] keys  [q] quit"
+}

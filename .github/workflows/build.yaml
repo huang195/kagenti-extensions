@@ -8,75 +8,91 @@ on:
     # Trigger on PR merges to main
     branches:
       - main
+  # Build (without pushing) on PRs, so a broken Dockerfile fails before merge
+  pull_request:
+    # ready_for_review starts the first run of a PR that left draft. Jobs skip while it is a draft.
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+    # Docs edits can't break an image build, so docs-only PRs skip it.
+    # Footgun: a filtered-out run reports "Expected" forever if this workflow is
+    # ever added to branch protection as a required check.
+    paths-ignore:
+      - "**.md"
   # Allow manual trigger
   workflow_dispatch:
 
+# Cancel a PR run that a newer push to the same PR replaced: its head is stale, and it would
+# otherwise hold one of the org's shared runner slots until it finished. Push, tag and dispatch runs
+# group on ref plus commit, so each has a group of its own and nothing on main or a tag is dropped or
+# cancelled (with a shared group GitHub drops a queued run when a newer one queues). Same convention as
+# rossoctl/context-guru#1363.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
-  packages: write
 
 jobs:
   build-and-push:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write  # push images to ghcr.io
 
     strategy:
+      # One failed image must not cancel the builds of the other images.
+      fail-fast: false
       matrix:
         image_config:
-          # Client Registration - registers workloads with Keycloak using SPIFFE ID
-          - name: client-registration
-            context: ./authbridge/client-registration
-            dockerfile: Dockerfile
-
-          # AuthProxy components - token exchange and traffic interception
-          - name: auth-proxy
-            context: ./authbridge/authproxy
-            dockerfile: Dockerfile
-
+          # iptables init container — used by envoy-sidecar mode to
+          # set up traffic redirection. Proxy-sidecar mode does not
+          # need this (HTTP_PROXY env var routing replaces iptables).
           - name: proxy-init
-            context: ./authbridge/authproxy
+            context: ./deploy/proxy-init
             dockerfile: Dockerfile.init
 
-          - name: envoy-with-processor
-            context: ./authbridge/authproxy
-            dockerfile: Dockerfile.envoy
+          # AuthBridge envoy-sidecar combined image —
+          # Envoy + cortex-envoy (ext_proc). SVIDs are fetched
+          # in-process over the SPIRE Workload API; no spiffe-helper.
+          - name: authbridge-envoy
+            context: .
+            dockerfile: cmd/cortex-envoy/Dockerfile
 
-          # SPIFFE Helper - fetches SPIFFE credentials from SPIRE (UBI-based fork)
-          - name: spiffe-helper
-            context: ./authbridge/spiffe-helper
-            dockerfile: Dockerfile
-
-          # Combined AuthBridge sidecar (envoy + go-processor + spiffe-helper + client-registration)
-          - name: authbridge
-            context: ./authbridge
-            dockerfile: authproxy/Dockerfile.authbridge
-
-          # Unified AuthBridge binary (Envoy + authbridge in one container)
-          # Drop-in replacement for envoy-with-processor
-          - name: authbridge-unified
-            context: ./authbridge
-            dockerfile: cmd/authbridge/Dockerfile
-
-          # Demo application for testing
-          - name: demo-app
-            context: ./authbridge/authproxy/quickstart/demo-app
-            dockerfile: Dockerfile
+          # cortex-envoy alone (ext_proc, envoy profile) on distroless
+          # static, for a platform that runs its own Envoy. No Envoy,
+          # no shell.
+          - name: cortex-extproc
+            context: .
+            dockerfile: cmd/cortex-envoy/Dockerfile.extproc
 
     steps:
       # 1. Checkout code
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      # 1b. Set up Go — the buildargs step resolves each image's GO_BUILD_TAGS
+      # from its profile at build time. Cheap to install for every matrix row
+      # (~1s of cache pull); no-op for rows that don't need it.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: scripts/profile-tags/go.mod
 
       # 2. Set up QEMU for multi-arch builds
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a  # v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4
 
       # 3. Set up Docker Buildx
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd  # v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
 
-      # 4. Log in to GitHub Container Registry
+      # 4. Log in to GitHub Container Registry (not on PRs: they don't push)
       - name: Log in to ghcr.io
-        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121  # v4
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -99,7 +115,7 @@ jobs:
       # 6. Extract Docker metadata
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@030e881283bb7a6894de51c315a6bfe6a94e05cf  # v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
         with:
           images: ghcr.io/${{ github.repository }}/${{ matrix.image_config.name }}
           tags: |
@@ -108,13 +124,48 @@ jobs:
             # Add 'latest' tag for version tags, workflow_dispatch, and pushes to main
             type=raw,value=latest,enable=${{ (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
 
+      # 6b. Resolve per-image build-args.
+      #   Every Go image passes GO_BUILD_TAGS naming a profile from
+      #     scripts/profile-tags. Plugins are all opt-in, so an
+      #     image built without tags registers NO plugins and rejects every
+      #     config it is handed — there is no safe empty default here.
+      #   The image with no Go plugin surface (proxy-init) still
+      #     leaves args empty; an undeclared build-arg is ignored.
+      - name: Resolve build args
+        id: buildargs
+        run: |
+          profile_tags() { go -C scripts/profile-tags run . "$1"; }
+          case "${{ matrix.image_config.name }}" in
+            authbridge-envoy|cortex-extproc)
+              {
+                echo "args<<EOF"
+                echo "GO_BUILD_TAGS=$(profile_tags envoy)"
+                echo "EOF"
+              } >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "args=" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
       # 7. Build and push image
       - name: Build and push ${{ matrix.image_config.name }}
-        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f  # v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
         with:
           context: ${{ matrix.image_config.context }}
           file: ${{ matrix.image_config.context }}/${{ matrix.image_config.dockerfile }}
-          push: true
-          platforms: linux/amd64,linux/arm64
+          # Dynamically-resolved args from step 6b: GO_BUILD_TAGS from
+          # scripts/profile-tags for every Go image. Images with no Go
+          # plugin surface resolve to empty.
+          # VERSION goes to every image; one that declares no ARG VERSION ignores it. The Go
+          # images stamp it into main.version, the metrics push's service.version.
+          build-args: |
+            ${{ steps.buildargs.outputs.args }}
+            VERSION=${{ steps.tag.outputs.tag }}
+          push: ${{ github.event_name != 'pull_request' }}
+          # PRs build amd64 only: arm64 runs under QEMU and only adds time.
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # No type=gha layer cache: its blobs filled the repo's 10 GB Actions cache, which
+          # evicted the Go caches and made the macOS and Windows CI jobs build cold (#2181).

@@ -1,0 +1,151 @@
+# Release Smoke Test (Linux) — #957
+#
+# Installs a just-published release exactly as a real user would (curl | sh,
+# downloading from GitHub Releases — there is no "install from a local build"
+# mode), then exercises the systemd install/upgrade/uninstall path for real.
+#
+# Triggers on Release binaries finishing, not on the tag/main push directly:
+# that guarantees the release assets this pulls from already exist, rather
+# than racing the upload.
+#
+# Runs on both amd64 and arm64 via a matrix: install.sh already does its own
+# `uname -m` arch detection and release-binaries.yaml already publishes
+# linux/arm64 tarballs, so no script needed changing. GitHub's ubuntu-24.04-arm
+# label (standard, GA, free for public repos) supplied the runner.
+#
+# THIS JOB IS COUNTED, so changing how many jobs it has is not a local decision.
+# Every leg fresh-installs the current stable release the way a person does, and
+# docs/install-stats/ subtracts those installs to estimate real ones. It reads
+# the count off this workflow's run list, per run — so going from one job to two
+# doubled what each run installs. scripts/collect-install-stats.sh therefore
+# records how many of each run's jobs ran the "Run the Linux release smoke test"
+# step, passed or failed, and the page subtracts that. Add or remove a leg here
+# and the arithmetic follows on its own; hardcode a number over there and it will
+# not. Renaming that step means updating the collector's jq to match.
+#
+# After the upgrade, the script sends one request through Cortex to a fake model
+# API and checks the session API recorded its tokens
+# (scripts/smoke_inference_check.sh; #957's third checklist bullet, #956 item 3d).
+# It reads the session API rather than the unattended capture path #955 will add.
+name: Release Smoke Test (Linux)
+# release-promote.yaml reads which release run started this one off the end of
+# this title, ", release run <id>": a run started by workflow_run records it
+# nowhere else. Change the two together.
+run-name: >-
+  Release Smoke Test (Linux) for ${{ github.event.workflow_run.head_branch }},
+  release run ${{ github.event.workflow_run.id }}
+
+on:
+  workflow_run:
+    # Must be byte-identical to release-binaries.yaml's own `name:` (lowercase
+    # "binaries") — workflow_run matches on name, not file path, and a mismatch
+    # fails silently: no run is ever created, nothing goes red.
+    workflows: ["Release binaries"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-smoke-test:
+    name: Linux install/upgrade/uninstall smoke test (${{ matrix.arch }})
+    # event == 'push' excludes Release binaries' workflow_dispatch dry runs,
+    # which build but never publish — nothing would exist yet to install.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'
+    strategy:
+      # fail-fast: false — each arch is an independently meaningful result,
+      # not a retry of the other; one arch failing shouldn't cancel the
+      # other's signal.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            # BOTH legs pin the same Ubuntu release, so a difference between
+            # them is the architecture rather than the OS. ubuntu-latest would
+            # not do that for long: GitHub moves it from 24.04 to 26.04 over
+            # Oct 19 - Nov 19 2026 (actions/runner-images#14748), and there is
+            # no "-latest" arm alias to follow it, so the amd64 leg would drift
+            # to a newer release on its own and an OS difference would read as
+            # an architecture result. It is not a cosmetic difference either:
+            # that image moves systemd 255 -> 259, and the systemd user
+            # install/upgrade path is most of what this test asserts.
+            runs-on: ubuntu-24.04
+          - arch: arm64
+            runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 25
+    steps:
+      # Pinned to the release's own commit, so the script asserts on output
+      # the binaries under test actually produce. The concrete risk this
+      # avoids: main's script asserts the no-op leg's "cortex <version> is
+      # installed and healthy.", which agentop setup prints — a run of
+      # main's current copy against an old enough release (one that
+      # predates agentop setup, e.g. v0.8.1) would assert on output that
+      # release never produces.
+      #
+      # The cost: a release older than this script itself can't be
+      # smoke-tested by re-running its workflow — v0.8.0/v0.8.1 predate it
+      # entirely. That's accepted: those releases already shipped, and the
+      # alternative — always running main's bleeding edge — breaks the
+      # common case (every release going forward) to partially help the
+      # uncommon one (re-testing something ancient).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      # A tag push's workflow_run.head_branch is the tag itself; a push to main
+      # (the rolling channel release-binaries.yaml just updated) reports "main" —
+      # mapped here to the same CHANNEL_TAG install.sh itself uses.
+      - name: Determine the tag under test
+        id: tag
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          branch="${BRANCH}"
+          case "${branch}" in
+            v*) tag="${branch}" ;;
+            main) tag="main-latest" ;;
+            *)
+              echo "::error::unexpected trigger branch/tag: ${branch}"
+              exit 1
+              ;;
+          esac
+          echo "tag=${tag}" >>"${GITHUB_OUTPUT}"
+
+      # Same enable-linger + wait-for-bus recipe ci.yaml's agentop leg already uses
+      # for the real-systemd integration test (#1076) — proven to work on GitHub's
+      # ubuntu-latest runners. The runner has no interactive login, so nothing has
+      # started a systemd --user session yet; enable-linger asks logind to start
+      # and keep one running. install.sh's systemd install path needs that same
+      # live session, or it hits the same "no reachable systemd --user session"
+      # refusal cmd_service_systemd_integration_test.go's requireRealSystemd
+      # guards against.
+      - name: Enable a systemd --user session
+        run: |
+          sudo loginctl enable-linger "$(whoami)"
+          rt="/run/user/$(id -u)"
+          for i in $(seq 1 30); do
+            [ -S "${rt}/bus" ] && break
+            sleep 1
+          done
+          echo "XDG_RUNTIME_DIR=${rt}" >>"${GITHUB_ENV}"
+          XDG_RUNTIME_DIR="${rt}" systemctl --user show-environment || {
+            echo "::error::systemd --user session not reachable after enable-linger"
+            exit 1
+          }
+
+      # scripts/collect-install-stats.sh matches this step by name to count the
+      # job's install. Rename both together.
+      - name: Run the Linux release smoke test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SMOKE_TEST_TAG: ${{ steps.tag.outputs.tag }}
+          # Anchors the post-upgrade version check to the exact commit that
+          # triggered THIS run, not whatever main-latest happens to point at
+          # by the time the assertion executes — a later merge can re-point
+          # the tag and clobber its assets while this job is still running.
+          SMOKE_TEST_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: sh scripts/release_smoke_test_linux.sh "${SMOKE_TEST_TAG}" "${SMOKE_TEST_SHA}"

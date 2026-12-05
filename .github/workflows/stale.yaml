@@ -1,9 +1,9 @@
 # Stale Issue and PR Management
 #
 # Thin caller for the org-wide reusable stale workflow.
-# Configuration and defaults are managed centrally in kagenti/.github.
+# Configuration and defaults are managed centrally in rossoctl/.github.
 #
-# Reference: https://github.com/kagenti/.github/blob/main/.github/workflows/stale.yaml
+# Reference: https://github.com/rossoctl/.github/blob/main/.github/workflows/stale.yaml
 #
 name: Close Stale Issues and PRs
 
@@ -13,9 +13,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  issues: write
-  pull-requests: write
+  contents: read
 
 jobs:
   stale:
-    uses: kagenti/.github/.github/workflows/stale.yaml@main
+    permissions:
+      contents: read
+      issues: write         # close stale issues
+      pull-requests: write  # close stale PRs
+    uses: rossoctl/.github/.github/workflows/stale.yaml@main

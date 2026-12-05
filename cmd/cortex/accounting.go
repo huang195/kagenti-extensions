@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/rossoctl/cortex/core/accounting"
+	"github.com/rossoctl/cortex/core/accounting/push"
+	"github.com/rossoctl/cortex/core/config"
+	"github.com/rossoctl/cortex/core/cost/pricing"
+	"go.opentelemetry.io/otel/metric"
+)
+
+// accountantStateFile is the accountant's Tracker snapshot, under ~/.cortex.
+const accountantStateFile = "accountant-state.json"
+
+// machineIDFile is the metrics push's service.instance.id, under ~/.cortex.
+const machineIDFile = "machine-id"
+
+// newAccountingHost builds the process's accountant host. The Tracker snapshot is a laptop
+// feature, decided by the same local-install test the session archive and the ledger use: a
+// pod restart starts fresh, and no provider cache outlives an hour anyway (design §5.4).
+//
+// The options come from accounting.OptionsFrom, the same constructor cmd/cortex-envoy uses, so
+// accounting.subscription_weights is read once here (the reloader refuses a reload that changes
+// them) the same way in both binaries.
+//
+// sink receives each computed Result for the llm.savings.* counters; nil when nothing is pushed.
+func newAccountingHost(c *config.Config, rates *pricing.Registry, sink *accounting.Sink) *accounting.Host {
+	opts := accounting.OptionsFrom(c, rates, sink)
+	if localInstall {
+		if dir, err := defaultCortexDir(); err == nil {
+			opts.SnapshotPath = filepath.Join(dir, accountantStateFile)
+		}
+	}
+	h := accounting.New(opts)
+	slog.Info("accounting enabled — context savings are computed by the accountant",
+		"snapshot", opts.SnapshotPath)
+	return h
+}
+
+// startMetricsPush starts the metrics push from c's metrics_push block, with the METRICS_PUSH_*
+// environment applied, and returns the sink the accountant host observes into, the raw
+// MeterProvider (for any other recorder that pushes through the same provider — see
+// core/accounting/reqstats), and the function that flushes and stops the push. All three are
+// no-ops/nil when nothing is pushed: no URL, disabled, or a block push.Start refuses — accounting
+// fails open, so a bad URL costs the metrics, not the process.
+//
+// The machine id is kept in ~/.cortex/machine-id on a local install (the same local-install test
+// the Tracker snapshot uses). In a cluster it is per process: a pod has no home to keep it in,
+// and a restarted pod is a new instance to the collector.
+func startMetricsPush(c *config.Config, rates pricing.Resolver) (*accounting.Sink, metric.MeterProvider, func(context.Context) error) {
+	idPath := ""
+	if localInstall {
+		if dir, err := defaultCortexDir(); err == nil {
+			idPath = filepath.Join(dir, machineIDFile)
+		}
+	}
+	mp, shutdown, err := push.Start(c.MetricsPush.Resolve(metricsPushEnv), version, idPath)
+	// The YAML block was already validated by config.Load, so a refusal here comes from the
+	// METRICS_PUSH_* environment: runtime input, so a WARN and no push, never a failed start.
+	if err != nil {
+		slog.Warn("metrics push off — the metrics_push block was refused", "error", err)
+		return nil, nil, func(context.Context) error { return nil }
+	}
+	return accounting.NewSink(mp, rates), mp, shutdown
+}
+
+// metricsPushEnv is the environment the metrics push block resolves against: os.Getenv,
+// except that portable mode ignores the METRICS_PUSH* variables.
+//
+// The generated portable config says `metrics_push: enabled: false`, and Resolve applies
+// the environment AFTER the file, so an exported METRICS_PUSH=true -- left in a shell rc
+// for an install -- turned the push on for a run that was told it writes one directory
+// you can delete. In portable mode the push follows the file alone: editing the file to
+// enabled: true is the explicit way to send it.
+func metricsPushEnv(name string) string {
+	if portableMode && strings.HasPrefix(name, "METRICS_PUSH") {
+		return ""
+	}
+	return os.Getenv(name)
+}

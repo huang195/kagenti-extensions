@@ -1,0 +1,591 @@
+name: Release binaries
+
+# Cross-compiles the `cortex` and `agentop` binaries and attaches them (with
+# SHA-256 checksums) to the GitHub Release for a `v*` tag. `cortex` carries the
+# agentop commands too (cmd/agentop/cli); `agentop` is the shim that execs
+# `cortex`, so there is one version number for both.
+# Both are pure-Go (CGO_ENABLED=0); each cmd module resolves core via its
+# `replace => ../../core`, so builds run per-module with GOWORK=off — no
+# workspace needed. workflow_dispatch runs a dry build that only uploads
+# workflow artifacts (no Release), for testing.
+#
+# `cortex-gateway` is the praxis-mode gateway, a Rust binary. scripts/build-gateway.sh
+# builds it on each platform's runner (static musl in rust:alpine on Linux) and
+# checks that it needs no library outside the OS.
+#
+# Four jobs: `version` derives the tag and the stamp once, `build` and
+# `build-gateway` hold only contents: read, and `publish` alone
+# can write. It publishes nothing unless every `build` tarball arrived.
+# `build-gateway` is optional: a failed gateway leg does not block the release, and
+# on main-latest the prune then removes the old gateway asset for that platform.
+# That is correct: checksums.txt would not list it, so nothing could verify it.
+#
+# The `hostegress` variant is Linux only, for moca's KVM hosts.
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version string to stamp for a dry-run build (no Release is created)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: read
+
+# Scoped by ref, because main-latest is the first FIXED, reused release target this
+# repo has had: every v* tag is unique, so two runs never contended for the same
+# assets before. Two merges inside one build window would otherwise have both runs
+# uploading every asset with --clobber, interleaving into a mixed asset set plus a
+# checksums.txt from whichever finished last — which users meet as "checksum
+# verification failed", an alarming message for what is really a publish race.
+# Superseding is right for a rolling channel: only the newest tip matters.
+# event_name is in the group, not just the ref: github.ref is refs/heads/main for BOTH a
+# push to main and a workflow_dispatch (which defaults to the default branch), so a ref-
+# only group let someone clicking "Run workflow" cancel a merge build mid-upload.
+concurrency:
+  group: release-binaries-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    # The developer channel is off until a release containing the newest_release()
+    # v-tag filter exists. Set MAIN_CHANNEL_ENABLED=true in repo variables after
+    # cutting that release.
+    #
+    # Precisely what that protects, because an earlier version of this comment
+    # overstated it: the DEFAULT one-liner is safe as soon as main carries the filter,
+    # since it resolves a v-tag and re-execs the released copy, and that copy's
+    # resolve_version then returns the v* tag it was handed without calling
+    # newest_release at all. What needs a filtered release is anyone invoking a
+    # RELEASED copy as the parent, fetched from a tag's URL — as the one-liner in
+    # v0.7.0's own "has no 'service' command" message does. (The one install.sh prints
+    # now, for an agentop with no setup command, fetches main's copy with --ref.) An
+    # unfiltered parent resolves the rolling release as its version and installs
+    # unreleased binaries.
+    #
+    # workflow_dispatch stays ungated: it publishes nothing, it only uploads artifacts.
+    if: >-
+      github.ref_type == 'tag'
+      || github.event_name == 'workflow_dispatch'
+      || vars.MAIN_CHANNEL_ENABLED == 'true'
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.derive.outputs.tag }}
+      version: ${{ steps.derive.outputs.version }}
+    steps:
+      - name: Derive the release tag and the version stamp
+        id: derive
+        env:
+          # Untrusted input passed via env (never interpolated into the script).
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_REF_NAME}" = "main" ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            # TAG names the rolling release and the assets, so the download URL is
+            # predictable. VERSION identifies the build, and the two must differ:
+            # agentop's serviceIsCurrent compares the stamp recorded in the installed
+            # launchd unit against the running binary to decide whether `service
+            # install` is a no-op. A constant stamp would report "Already current"
+            # while the old binary kept running — hiding upgrades on the one channel
+            # that changes every merge.
+            #
+            # "main-latest", not "main": a GitHub release needs a git tag, and a tag
+            # named `main` collides with the branch. Verified — `git rev-parse main`
+            # then resolves to the tag, every git command warns that the refname is
+            # ambiguous, and the tag freezes at the first publish while the branch
+            # moves on. Must match CHANNEL_TAG in install.sh.
+            TAG="main-latest"
+            VERSION="main-$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          else
+            TAG="${INPUT_TAG:-dev}"
+            VERSION="${INPUT_TAG:-dev}"
+          fi
+          echo "Building ${VERSION} for release ${TAG}"
+          # Every later job reads both from here rather than re-deriving them. The
+          # publish step once used GITHUB_REF_NAME, which is "main" on a main push — it
+          # would have published to the wrong tag the moment the two stopped being equal.
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: cmd/cortex/go.mod
+
+      - name: Build binaries (linux/darwin/windows, amd64/arm64)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # cortex variants: "<suffix>:<build-tags>". Empty suffix is
+          # the default artifact. Every plugin is opt-in, so a variant with no
+          # tags would register NO plugins and reject every config it is given —
+          # each entry must name a profile. Profiles live in
+          # scripts/profile-tags; never enumerate tag combos here.
+          profile_tags() { go -C scripts/profile-tags run . "$1"; }
+          full_tags=$(profile_tags full)
+          hostegress_tags=$(profile_tags hostegress)
+          declare -a proxy_variants=(
+            ":${full_tags}"
+            "hostegress:${hostegress_tags}"
+          )
+
+          # pack <os> <archive-without-extension> <binary>: a .tar.gz, or on Windows a
+          # .zip of the .exe (#1520), the format a Windows user can open without tools.
+          pack() {
+            local os="$1" archive="$2" bin="$3"
+            if [ "${os}" = windows ]; then
+              ( cd dist && zip -q "${archive#dist/}.zip" "${bin}" )
+            else
+              tar -C dist -czf "${archive}.tar.gz" "${bin}"
+            fi
+            rm -f "dist/${bin}"
+          }
+
+          build_proxy() {
+            local variant="$1" tags="$2" os="$3" arch="$4"
+            local suffix=""; [ -n "${variant}" ] && suffix="-${variant}"
+            local bin="cortex"; [ "${os}" = windows ] && bin="cortex.exe"
+            # ${TAG}, not ${VERSION}: the filename has to match the download URL the
+            # installer builds from the release tag. They are the same string for a
+            # v* tag and differ only on the rolling channel release.
+            echo "==> cortex${suffix} ${os}/${arch}"
+            ( cd cmd/cortex && \
+              GOWORK=off CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+              go build -trimpath \
+                -tags "${tags}" \
+                -ldflags "-s -w -X main.version=${VERSION}" \
+                -o "${GITHUB_WORKSPACE}/dist/${bin}" . )
+            pack "${os}" "dist/cortex${suffix}_${TAG}_${os}_${arch}" "${bin}"
+          }
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"; arch="${target#*/}"
+            bin="agentop"; [ "${os}" = windows ] && bin="agentop.exe"
+
+            # No -X main.version: the shim has no version of its own to stamp. It
+            # execs the cortex beside it, and that binary answers --version — which is
+            # the point of merging them, so that the two cannot disagree.
+            echo "==> agentop ${os}/${arch} (shim)"
+            ( cd cmd/agentop && \
+              GOWORK=off CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
+              go build -trimpath \
+                -ldflags "-s -w" \
+                -o "${GITHUB_WORKSPACE}/dist/${bin}" . )
+            pack "${os}" "dist/agentop_${TAG}_${os}_${arch}" "${bin}"
+
+            for entry in "${proxy_variants[@]}"; do
+              # The moca driver is Unix only, and moca's KVM hosts are Linux.
+              if [ "${entry%%:*}" = hostegress ] && [ "${os}" != linux ]; then continue; fi
+              build_proxy "${entry%%:*}" "${entry#*:}" "${os}" "${arch}"
+            done
+          done
+          ls -l dist
+
+      - name: Check that the hostegress build carries the moca driver
+        # Only linux/amd64, natively: the runner is amd64.
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/hostegress"
+          tar -xzf "dist/cortex-hostegress_${TAG}_linux_amd64.tar.gz" -C "${RUNNER_TEMP}/hostegress"
+          sh scripts/check-hostegress-driver.sh "${RUNNER_TEMP}/hostegress/cortex"
+
+      - name: Upload the tarballs for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist-go
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  build-gateway:
+    name: build-gateway (${{ matrix.os }}/${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    # A failed leg must not fail the run: release-smoke-linux.yaml runs only after a
+    # successful run, so the release would ship with no smoke test.
+    continue-on-error: true
+    strategy:
+      # Each platform is optional on its own: install.sh --praxis checks per os/arch
+      # in checksums.txt, so two of three tarballs is a valid release.
+      fail-fast: false
+      matrix:
+        include:
+          - {os: darwin, arch: arm64, runner: macos-15}
+          - {os: linux, arch: amd64, runner: ubuntu-latest}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      # Run with `docker run`, not as a job container: GitHub's runner cannot run
+      # JavaScript actions (checkout, upload-artifact) inside an Alpine container on
+      # arm64.
+      RUST_ALPINE: docker.io/library/rust:1.96.0-alpine@sha256:f87aa870663e2b57ec8c69de82c7eedf7383bee987eef7612c0359635eaadb41
+      # Clean hosts for the built binary: musl with no build tools, and no libc and
+      # no OpenSSL at all. Plain alpine ships libssl3, so it is not the second one.
+      ALPINE: docker.io/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+      DISTROLESS: gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build cortex-gateway
+        run: |
+          set -euo pipefail
+          # The runner user makes dist/, so it can delete the binary root writes there.
+          mkdir -p dist
+          if [ "${TARGET_OS}" = linux ]; then
+            docker run --rm -v "${GITHUB_WORKSPACE}:/src" -w /src -e VERSION \
+              "${RUST_ALPINE}" sh scripts/build-gateway.sh
+          else
+            sh scripts/build-gateway.sh
+          fi
+
+      - name: Run cortex-gateway on clean hosts
+        if: matrix.os == 'linux'
+        run: |
+          set -euo pipefail
+          # glibc host, musl host, and a host with no libc and no OpenSSL.
+          dist/cortex-gateway --version
+          docker run --rm -v "${GITHUB_WORKSPACE}/dist:/d:ro" "${ALPINE}" /d/cortex-gateway --version
+          docker run --rm -v "${GITHUB_WORKSPACE}/dist:/d:ro" "${DISTROLESS}" /d/cortex-gateway --version
+
+      - name: Package cortex-gateway
+        run: |
+          set -euo pipefail
+          tar -C dist -czf "dist/cortex-gateway_${TAG}_${TARGET_OS}_${TARGET_ARCH}.tar.gz" cortex-gateway
+          rm -f dist/cortex-gateway
+          ls -l dist
+
+      - name: Upload the tarball for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist-gateway-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [version, build, build-gateway]
+    # Run whatever build-gateway did, but only when build succeeded.
+    # !cancelled() is needed: without a status function, a failed need skips this job.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      # create/update the Release, upload assets, and move the rolling tag.
+      #
+      # This is reachable on every `main` push now, not only on tag pushes, so it
+      # deserves a look at the moment it starts mattering, which is when
+      # MAIN_CHANNEL_ENABLED flips rather than when this merges. It is listed as a
+      # pre-enable check in CONTRIBUTING for that reason. Nothing in this job
+      # compiles: it receives finished tarballs from jobs that cannot write.
+      contents: write
+      # Build provenance for every tarball (actions/attest-build-provenance).
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Every commit and tag, so release_notes.sh can find the previous release
+          # by ancestry. blob:none keeps that to commits and trees.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Download the tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check every tarball is present, and write checksums.txt
+        run: |
+          set -euo pipefail
+          # Fail closed: a release missing any of these must not publish. On
+          # main-latest the prune below deletes whatever dist/ lacks, so a silent gap
+          # here would also remove the previous build's asset from the release.
+          missing=""
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"; arch="${target#*/}"
+            ext="tar.gz"; [ "${os}" = windows ] && ext="zip"
+            for name in agentop cortex; do
+              f="dist/${name}_${TAG}_${os}_${arch}.${ext}"
+              [ -s "${f}" ] || missing="${missing} ${f}"
+            done
+          done
+          for target in linux/amd64 linux/arm64; do
+            f="dist/cortex-hostegress_${TAG}_${target%/*}_${target#*/}.tar.gz"
+            [ -s "${f}" ] || missing="${missing} ${f}"
+          done
+          if [ -n "${missing}" ]; then
+            echo "::error::Missing release tarballs:${missing}"
+            exit 1
+          fi
+          # cortex-gateway is optional: warn, do not add it to missing.
+          for target in darwin/arm64 linux/amd64 linux/arm64; do
+            f="dist/cortex-gateway_${TAG}_${target%/*}_${target#*/}.tar.gz"
+            [ -s "${f}" ] || echo "::warning::No cortex-gateway tarball for ${target}. This release ships without it."
+          done
+          # An agentop from before the cpex removal asks a cpex install for this name.
+          # The copy is the default cortex, so that agentop moves the install itself.
+          # setup gets no --cpex from it. Drop this with the release-notes line below.
+          for target in darwin/arm64 linux/amd64 linux/arm64; do
+            p="${TAG}_${target%/*}_${target#*/}.tar.gz"
+            cp "dist/cortex_${p}" "dist/cortex-cpex_${p}"
+          done
+          ( cd dist && sha256sum ./*.tar.gz ./*.zip > checksums.txt )
+          ls -l dist
+          cat dist/checksums.txt
+
+      - name: Attest build provenance
+        # Same condition as the publish step: a dry run attests nothing.
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+      - name: Publish to GitHub Release
+        # A main push publishes too, which is the whole point of the channel; the
+        # job-level gate already requires MAIN_CHANNEL_ENABLED for that path.
+        #
+        # `event_name == 'push'` ALONE, deliberately. A tag push already satisfies it,
+        # so adding `ref_type == 'tag'` bought nothing except one bad case: dispatching
+        # this workflow against a tag ref gives ref_type=='tag' with
+        # event_name=='workflow_dispatch', which published and --clobbered that
+        # release's assets. The dry run is supposed to publish nothing.
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # TAG comes from the version job — one derivation, not two.
+          [ -n "${TAG:-}" ] || { echo "TAG not set by the version job" >&2; exit 1; }
+          # This decides who gets the release. A prerelease never takes GitHub's
+          # "Latest" badge, and Latest is what the plain one-liner installs, so a
+          # flagged release reaches only someone who names it with --ref. `main` belongs
+          # here or the rolling release takes the badge, displacing the newest real
+          # release.
+          prerelease=""
+          case "${TAG}" in
+            main-latest | *-rc* | *-alpha* | *-beta*) prerelease="--prerelease" ;;
+          esac
+          # Every other release is created as a prerelease too, until it is tested
+          # (#956). release-promote.yaml clears the flag, and gives it Latest, once
+          # both release smoke tests have passed on these binaries. Only on create:
+          # see the comment on the edit below for why an existing release keeps its
+          # flags. A tag spelled neither way (v0.9.0-pre1) stays a prerelease, since
+          # only vX.Y.Z is promoted.
+          staged=""
+          [ -n "${prerelease}" ] || staged="--prerelease"
+          # Build release notes one line at a time so no single string
+          # exceeds yamllint's 150-char cap. Single-quoted arguments keep
+          # backticks literal (no shell expansion).
+          notes=""
+          add() { notes="${notes}${1}"$'\n'; }
+          # The PRs merged since the previous release lead the page: they are what
+          # someone deciding whether to upgrade came for. A failure here costs the
+          # list, not the release. main-latest is skipped; its notes are replaced below.
+          if [ "${TAG}" != "main-latest" ]; then
+            if changes=$(sh scripts/release_notes.sh "${TAG}"); then
+              if [ -n "${changes}" ]; then
+                add "${changes}"
+                add ''
+                add '## Install'
+                add ''
+              fi
+            else
+              echo "::warning::Could not list the changes since the previous release; publishing ${TAG} without them."
+            fi
+          fi
+          add 'Prebuilt `cortex` and `agentop` binaries for linux and macOS (amd64/arm64),'
+          add 'and a Windows preview (see below).'
+          add '`cortex` now carries the agentop commands as well: `cortex <command>`.'
+          add '`agentop` is a small shim that execs it, so every `agentop …` command,'
+          add 'script and service unit keeps working and both report one version.'
+          # The laptop cpex build is gone. Drop this, and the cortex-cpex_* copies above,
+          # once no supported release ships a cpex laptop build.
+          add 'The laptop cpex build is removed. `cortex-cpex_*` is a copy of `cortex_*`,'
+          add 'so that an older `agentop update` moves a cpex install to the default build.'
+          add 'If `cortex --version` prints `(cpex)`, remove any `cpex` entry from `pipeline`'
+          add 'in `~/.cortex/config.yaml` first: the default build does not start on it.'
+          add 'Laptop policy now uses `--praxis`: see docs/praxis-policy.md,'
+          add '"Move from the CPEX plugin".'
+          # Name the gateway only when this release has at least one gateway tarball.
+          # No platform list: a failed leg leaves a platform out, and the assets show which.
+          if ls dist/cortex-gateway_*.tar.gz >/dev/null 2>&1; then
+            add '`cortex-gateway_*` is the praxis-mode gateway (static on linux).'
+            add 'Install it with `install.sh --praxis`.'
+          fi
+          add '`cortex-hostegress_*` (linux amd64/arm64) is the egress proxy for moca KVM hosts,'
+          add 'in place of `moca-egress`. It is not a laptop build.'
+          add 'Every archive (`.tar.gz` and `.zip`) carries build provenance:'
+          add '`gh attestation verify <archive> --repo rossoctl/cortex`.'
+          add ''
+          # The rename shipped with no alias, so it has to be said somewhere a v0.7.0
+          # user will look. Drop this once no supported release predates it.
+          add '`agentop` was called `abctl` through v0.7.0. `agentop setup`, which the installer hands'
+          add 'off to, deletes the old `~/.local/bin/abctl`; delete one you installed by hand yourself.'
+          add '`cortex` was called `authbridge-proxy` (and `cortex-envoy`, `-cpex`, `-praxis` were'
+          add '`authbridge-*`); image and container names are unchanged. Setup removes the old'
+          add 'binary once the service no longer runs it. Stop a proxy you started by hand first.'
+          add ''
+          add 'Verify downloads with `sha256sum -c checksums.txt`, which lists the `.zip` files too.'
+          add 'On macOS, clear the Gatekeeper quarantine after extracting:'
+          add '`xattr -dr com.apple.quarantine ./cortex ./agentop`.'
+          # Whoever is asked to try a release candidate lands on this page, and the
+          # one-liner they already know will not install it.
+          if [ -n "${prerelease}" ]; then
+            add ''
+            add 'This is a prerelease: the plain one-liner does not install it. To try it:'
+            add "    curl -fsSL https://www.rossoctl.dev/cortex/install.sh | sh -s -- --ref=${TAG}"
+          fi
+          # A new stable release is staged (${staged} above) until both release smoke
+          # tests pass. Nothing edits these notes when it is promoted, so this has to
+          # read true before and after. Not for an odd spelling (v0.9.0-pre1), which
+          # is staged but never promoted.
+          if [ -n "${staged}" ] && printf '%s\n' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            add ''
+            add 'A new release is published as a prerelease, and made a full release once the Linux'
+            add 'and macOS release smoke tests pass. If this one is still marked Pre-release, they'
+            add 'have not passed yet. To try it anyway:'
+            add "    curl -fsSL https://www.rossoctl.dev/cortex/install.sh | sh -s -- --ref=${TAG}"
+          fi
+          # The rolling release is not a release, and its notes should not read like
+          # one — someone landing on it from a search result needs to know that
+          # before they install it.
+          if [ "${TAG}" = "main-latest" ]; then
+            notes=""
+            add 'Unreleased build from the tip of `main`, rebuilt on every merge. Not a release.'
+            add ''
+            add 'Install with:'
+            add '    curl -fsSL https://www.rossoctl.dev/cortex/install.sh | sh -s -- --ref=main'
+            add ''
+            add 'The build is reported as `main-<sha>` by `cortex --version`; `agentop --version`'
+            add 'asks the same binary. For a supported install, use the plain one-liner, which'
+            add 'installs the newest stable release.'
+          fi
+          # Windows (#1520), after the channel-specific block above, which replaces the notes
+          # on main-latest: every release with Windows archives keeps this guidance.
+          add ''
+          add '## Windows (preview)'
+          add ''
+          add '`agentop_*_windows_*.zip` and `cortex_*_windows_*.zip` (amd64/arm64). In PowerShell:'
+          add ''
+          add '    irm https://www.rossoctl.dev/cortex/install.ps1 | iex'
+          add ''
+          add 'It checks each `.zip` against `checksums.txt`, unblocks the unsigned binaries and adds'
+          add 'their folder to your user PATH. Then, in a NEW terminal (an open one keeps the old PATH),'
+          add 'run `cortex --local`, and `cortex observe` in another. `cortex service`, `setup`,'
+          add '`uninstall` and `update` are not supported there yet. See docs/windows.md.'
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            # Uploading assets does not move the tag, so on a REUSED tag the release
+            # would keep pointing at its first-publish commit forever: the "Source
+            # code" archives and the commit shown on the release page would drift
+            # further from the binaries beside them on every merge. Renaming the tag to
+            # main-latest fixed ref ambiguity with the branch; it did nothing about
+            # freezing. Only for the rolling tag — a v* release must never be moved.
+            if [ "${TAG}" = "main-latest" ]; then
+              gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+                -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+            fi
+            gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/checksums.txt --clobber
+            # --clobber replaces same-named assets but never deletes others, so every
+            # name this build stops producing lingers on the rolling release: frozen at
+            # its last build, and missing from checksums.txt, so nothing can verify it.
+            # Leaving that to a human did not work: abctl_*, authbridge-proxy*_* and
+            # cortex-{lite,sessionbudget}_* all outlived the builds that made them. So
+            # delete whatever dist/ does not hold. After the upload, so a failed upload
+            # deletes nothing; a failed list or delete only leaves what was already
+            # there, so either one warns rather than fails the publish. Only for the
+            # rolling tag: a v* release is published once, and may carry assets
+            # attached by hand.
+            if [ "${TAG}" = "main-latest" ]; then
+              if names=$(gh release view "${TAG}" --json assets --jq '.assets[].name'); then
+                printf '%s\n' "${names}" | while IFS= read -r name; do
+                  [ -e "dist/${name}" ] && continue
+                  echo "Deleting stale asset ${name}"
+                  gh release delete-asset "${TAG}" "${name}" --yes \
+                    || echo "::warning::Could not delete stale asset ${name} from ${TAG}."
+                done
+              else
+                echo "::warning::Could not list the assets of ${TAG}; stale ones were not pruned."
+              fi
+            fi
+            # A v* release that already exists was created either by an earlier run of
+            # this job, flagged already, or by hand before this ran — from the Releases
+            # page, say, where nothing flags it by its tag. Unflagged, a release
+            # candidate takes the Latest badge and the plain one-liner installs it.
+            # Flagging it here lets the tag decide, whichever path created the
+            # release; for main-latest it changes nothing.
+            #
+            # Not ${staged}: a stable release that already exists has been Latest, or
+            # may be now, and flagging it would hand Latest back to the release before
+            # it. The auto-updater follows Latest both ways, so every install that
+            # checked before the smoke tests passed would go back a version. A
+            # release created from the Releases page first therefore skips the gate.
+            if [ -n "${prerelease}" ]; then
+              gh release edit "${TAG}" --prerelease >/dev/null
+            fi
+          else
+            # --target "${GITHUB_SHA}": without it the API defaults target_commitish to
+            # the repository's default branch at call time, not the commit that was
+            # built. Usually the same on a main push, but it is exactly the drift the
+            # PATCH above exists to prevent — and it made the FIRST publish create the
+            # tag at the wrong commit, so the two paths disagreed.
+            gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/checksums.txt \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" --notes "${notes}" ${prerelease} ${staged}
+          fi
+
+      - name: Upload dry-run artifacts
+        # workflow_dispatch only. `!= 'tag'` also matched a main push, which now
+        # publishes a real release — it would have uploaded a redundant artifact
+        # copy of every asset on every merge.
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v4
+        with:
+          name: release-binaries
+          path: dist/*
+          if-no-files-found: error

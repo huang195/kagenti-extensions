@@ -9,7 +9,7 @@ please report it responsibly.
 
 1. **Do NOT create public GitHub issues** for security vulnerabilities
 2. **Email**: Report vulnerabilities privately via GitHub Security Advisories
-   - Go to the [Security tab](../../security/advisories/new) and create a new advisory
+   - Go to the [Security tab](https://github.com/rossoctl/cortex/security/advisories/new) and create a new advisory
 3. **Include**: A clear description of the vulnerability, steps to reproduce,
    and potential impact
 
@@ -33,11 +33,11 @@ This project implements several security controls:
 - **CI Security Scans**: Dependency Review, Trivy (filesystem + IaC), Bandit (Python), Hadolint (Dockerfiles), Shellcheck, YAML Lint
 - **OpenSSF Scorecard**: Automated security health metrics
 - **Dependency Updates**: Dependabot for GitHub Actions dependencies
-- **Pre-commit Hooks**: Trailing whitespace, go fmt/vet, Helm lint
+- **Pre-commit Hooks**: `trailing-whitespace`, `end-of-file-fixer`, `check-added-large-files`, `check-yaml`, `check-json`, `check-merge-conflict`, `mixed-line-ending`, `ai-assisted-by-trailer` (commit-msg stage), `check-doc-links`, `ruff`, `ruff-format`
 - **PR Verification**: Conventional commit enforcement via pr-verifier
 
 ## Security-Related Configuration
 
 For deployment security configuration, see:
-- [AuthBridge README](authbridge/README.md) - Authentication bridge architecture
-- [kagenti-operator](https://github.com/kagenti/kagenti-operator) - Admission webhook configuration (migrated from this repo)
+- [Cortex architecture](docs/architecture.md) - Cortex authentication architecture
+- [operator](https://github.com/rossoctl/operator) - Admission webhook configuration (migrated from this repo)

@@ -1,49 +1,160 @@
 version: 2
+# Every entry groups all its version updates into one weekly PR. Separate PRs on one
+# go.sum conflict when one of them merges, and each rebase runs full CI again: in
+# Oct-Nov 2026, 98 Dependabot PRs ran CI 310 times, 193 of them for /core.
 updates:
   # GitHub Actions
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/*"
+      # A dependency joins the first group that matches, so CodeQL stays above.
+      actions:
+        patterns: ["*"]
 
-  # Go - AuthProxy
+  # Go - core (the shared library — pulled in by every cmd/* binary
+  # via replace directives, so updates here flow into everything).
   - package-ecosystem: gomod
-    directory: /authbridge/authproxy
+    directory: /core
     schedule:
       interval: weekly
+    groups:
+      core:
+        patterns: ["*"]
+    ignore:
+      # gobwas/glob v1 is a breaking API change, not just the engine rewrite
+      # its release notes describe: Compile went from returning the Glob
+      # interface to a concrete *Pattern, and Glob was removed. core
+      # declares glob.Glob in listener/skiphost, routing and
+      # plugins/tokenbroker — and OPA declares it too (v1/topdown/glob.go,
+      # v1/bundle/bundle.go, still true at 1.20.1), so v1 cannot be adopted
+      # here until OPA migrates. Blocked outside this repo; see #829.
+      #
+      # Matching semantics are NOT the blocker: a v0.2.3-vs-v1.0.0 diff over
+      # the repo's real pattern corpus (36 patterns x 29 hosts) differed only
+      # on the empty host, which skiphost never passes to glob. Drop this
+      # ignore once OPA is on the glob v1 API.
+      - dependency-name: "github.com/gobwas/glob"
+        update-types: ["version-update:semver-major"]
+      # bifrost/core v1.8.0 raised its own go directive to 1.27.0, which Go
+      # propagates into every module in the workspace. Adopting it is a Go
+      # 1.27 migration, not a dependency bump: it needs go.work
+      # bumped and the four digest-pinned golang:1.26-alpine builders in
+      # cmd/*/Dockerfile moved to 1.27 (they set GOWORK=off but not
+      # GOTOOLCHAIN, so they would silently download the 1.27 toolchain
+      # mid-build rather than fail). core uses three symbols from
+      # bifrost's core/schemas, so v1.8 buys nothing today.
+      #
+      # Range rather than update-types, so v1.7.x patches keep flowing —
+      # v1.7.15 is the newest release still on go 1.26.5 (see #840). There is
+      # no API break waiting: v1.8.4 was built and tested against core
+      # with go.work at 1.27.0 and the suite passed. Drop this range when the
+      # Go 1.27 move is made deliberately.
+      - dependency-name: "github.com/maximhq/bifrost/core"
+        versions: [">=1.8.0"]
 
-  # Python - root (tests)
-  - package-ecosystem: pip
-    directory: /
+  # Go - mode-specific binaries
+  - package-ecosystem: gomod
+    directory: /cmd/cortex
     schedule:
       interval: weekly
-
-  # Python - client-registration
-  - package-ecosystem: pip
-    directory: /authbridge/client-registration
+    groups:
+      cmd-cortex:
+        patterns: ["*"]
+    ignore:
+      # See the core entry above for why glob v1 is blocked.
+      - dependency-name: "github.com/gobwas/glob"
+        update-types: ["version-update:semver-major"]
+      # Indirect via core. See the core entry above for why bifrost
+      # v1.8+ is gated on the Go 1.27 move.
+      - dependency-name: "github.com/maximhq/bifrost/core"
+        versions: [">=1.8.0"]
+      # Indirect via cmd/agentop, which cortex links for `cortex`.
+      # Same range and same reason as the cmd/agentop entry below: go-tuf
+      # v2.5.0 needs Go 1.27. This entry has to exist separately, because a
+      # bump arriving through cortex's own go.mod would not consult that one.
+      - dependency-name: "github.com/theupdateframework/go-tuf/v2"
+        versions: [">=2.5.0"]
+  - package-ecosystem: gomod
+    directory: /cmd/cortex-envoy
     schedule:
       interval: weekly
+    groups:
+      cmd-cortex-envoy:
+        patterns: ["*"]
+    ignore:
+      # See the core entry above for why glob v1 is blocked.
+      - dependency-name: "github.com/gobwas/glob"
+        update-types: ["version-update:semver-major"]
+      # Indirect via core. See the core entry above for why bifrost
+      # v1.8+ is gated on the Go 1.27 move.
+      - dependency-name: "github.com/maximhq/bifrost/core"
+        versions: [">=1.8.0"]
+  # Go - agentop TUI
+  - package-ecosystem: gomod
+    directory: /cmd/agentop
+    schedule:
+      interval: weekly
+    groups:
+      cmd-agentop:
+        patterns: ["*"]
+    ignore:
+      # See the core entry above for why glob v1 is blocked.
+      - dependency-name: "github.com/gobwas/glob"
+        update-types: ["version-update:semver-major"]
+      # go-tuf v2.5.0 and later need go 1.27, and so does the sigstore v1.11.3
+      # that v2.5.0 brings in (#2269). That is part of the Go 1.27 move in the
+      # bifrost entry above. Drop this range when that move is made.
+      - dependency-name: "github.com/theupdateframework/go-tuf/v2"
+        versions: [">=2.5.0"]
 
-  # Docker - AuthProxy
+  # Go - storage backends (direct deps: go-redis, miniredis)
+  - package-ecosystem: gomod
+    directory: /core/storage/redis
+    schedule:
+      interval: weekly
+    groups:
+      core-storage-redis:
+        patterns: ["*"]
+
+  # Rust - praxis workspace
+  - package-ecosystem: cargo
+    directory: /praxis
+    schedule:
+      interval: weekly
+    groups:
+      praxis:
+        patterns: ["*"]
+    # openssl-src is transitive (openssl, vendored), so the default skips it. Its bump
+    # is how cortex-gateway gets OpenSSL CVE fixes (praxis/README.md). With an allow
+    # list, only listed dependencies update, so direct must stay.
+    allow:
+      - dependency-type: direct
+      - dependency-name: openssl-src
+        dependency-type: indirect
+    ignore:
+      # praxis/filters must use the praxis-policy version that praxis-proxy uses.
+      # Two versions give two PluginFactory traits, and cortex-gateway does not
+      # compile (#2267). praxis-proxy 0.8.0 uses 0.6.0. Remove this rule when a
+      # praxis-proxy release uses 0.7.
+      - dependency-name: "praxis-policy"
+        versions: [">=0.7.0"]
+      # praxis/filters must use the metrics version that praxis-proxy uses. Two
+      # versions give two global recorders, and the filter counters do not show on
+      # /metrics (#2356). praxis-proxy 0.8.0 uses 0.24. Remove this rule when a
+      # praxis-proxy release uses 0.25.
+      - dependency-name: "metrics"
+        versions: [">=0.25.0"]
+
+  # Docker - proxy-init (iptables init container, envoy-sidecar mode)
   - package-ecosystem: docker
-    directory: /authbridge/authproxy
+    directory: /deploy/proxy-init
     schedule:
       interval: weekly
-
-  # Docker - AuthProxy go-processor
-  - package-ecosystem: docker
-    directory: /authbridge/authproxy/go-processor
-    schedule:
-      interval: weekly
-
-  # Docker - AuthProxy quickstart demo-app
-  - package-ecosystem: docker
-    directory: /authbridge/authproxy/quickstart/demo-app
-    schedule:
-      interval: weekly
-
-  # Docker - client-registration
-  - package-ecosystem: docker
-    directory: /authbridge/client-registration
-    schedule:
-      interval: weekly
+    groups:
+      proxy-init:
+        patterns: ["*"]

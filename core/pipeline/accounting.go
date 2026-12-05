@@ -1,0 +1,316 @@
+package pipeline
+
+import (
+	"log/slog"
+	"sync/atomic"
+
+	"github.com/rossoctl/accountant"
+)
+
+// RequestAccountant is the per-request hook the accountant host (core/accounting.Host)
+// implements. Pipeline.Run calls RequestStart before the first plugin and RequestEnd after
+// the last one, on a request the pipeline let through.
+//
+// The hook lives in Run, not in each listener (the design put it in the listeners, §5.3a):
+// Run is the one place every listener passes that sees the body before the first plugin and
+// after the last, so the three listeners need no change of their own.
+//
+// RequestEnd is not called on a Reject or a cancel. A refused request never went upstream, so
+// there is nothing to account for, and no work may start for it (Review Focus 1). Both calls
+// run on the request goroutine and must return at once: the host does its hashing on a
+// goroutine of its own.
+type RequestAccountant interface {
+	RequestStart(pctx *Context)
+	RequestEnd(pctx *Context)
+}
+
+// WithAccountant attaches the process's accountant host to the pipeline. With one set, Run
+// keeps the client body (ClientBody) and calls the hooks, and NeedsRequestBody is true, so
+// every listener buffers the request body. A nil a attaches nothing.
+//
+// Only the outbound chain gets one: inference requests leave through it, and the host is
+// process-scoped, so the pipelines a reload builds share it and its Tracker state.
+func WithAccountant(a RequestAccountant) Option {
+	return func(o *options) {
+		o.accountant = a
+	}
+}
+
+// ClientBody is the request body as the client sent it, before the first plugin ran. Nil when
+// the pipeline has no accountant: nothing is kept then.
+//
+// It is the listener's own slice, not a copy. That is safe because SetBody replaces pctx.Body
+// rather than writing into it, so a mutator's rewrite leaves the client's bytes as they were.
+// A plugin must not write into pctx.Body in place; none does.
+func (c *Context) ClientBody() []byte { return c.clientBody }
+
+// SetBilledBody sets how the accountant host reads the forwarded body as the provider bills
+// it (accountant R56). The host calls f once, in RequestEnd, with the body that goes upstream,
+// and records the body f returns. unplaced true means the change cannot be described to the
+// library: the host books no figure for the request (SkipInput.UnplacedDeferral).
+//
+// context-guru's tool deferral needs it: a tool with defer_loading stays in the bytes sent, but
+// the provider bills no definition for it. RequestEnd reads the hook before the first send, so
+// a Resender does not need to clear it on a resend; the one nil call is OnRequest's own, for a
+// write that SetBody did not apply. Under on_error: observe the call does nothing, because the
+// change was not sent.
+func (c *Context) SetBilledBody(f func(forwarded []byte) (billed []byte, unplaced bool)) {
+	if f != nil && c.Observing() {
+		return
+	}
+	c.billed = f
+}
+
+// BilledBody returns forwarded as the provider bills it: forwarded itself when no plugin set
+// SetBilledBody. See SetBilledBody.
+func (c *Context) BilledBody(forwarded []byte) (billed []byte, unplaced bool) {
+	if c.billed == nil {
+		return forwarded, false
+	}
+	return c.billed(forwarded)
+}
+
+// ReportOps records the context operations a plugin made on this request, for the accountant
+// (accountant/docs/cortex-wiring.md W5.1). The ops are kept in call order, which is pipeline
+// order.
+//
+// The framework stamps two fields, so a plugin does not have to know its own name or policy:
+// Operator is set to the plugin's name when the plugin left it empty, and DryRun is set when the
+// plugin runs under on_error: observe, because its write was computed and not sent. A DryRun the
+// plugin set itself is kept. A plugin whose write did not apply reports the op with DryRun set,
+// or no op.
+//
+// The stamp reads the plugin being dispatched, so ReportOps belongs on the request goroutine,
+// inside OnRequest. A report from any other goroutine uses OpReporter.
+func (c *Context) ReportOps(ops ...accountant.Operation) {
+	if len(ops) == 0 {
+		return
+	}
+	operator, dryRun := c.currentPlugin, c.currentPolicy == ErrorPolicyObserve
+	c.appendOps(operator, dryRun, ops)
+}
+
+// OpReporter is a goroutine-safe handle for reporting context operations under a fixed operator
+// name and dry-run state, captured once on the request goroutine via Context.OpReporter. It is
+// the form for a report that may come from a goroutine other than the request's: an engine's
+// model call, which context-guru makes on goroutines of its own.
+//
+// Keeping operator and dryRun inside OpReporter, rather than accepted as Report arguments, keeps
+// the Operator stamp under the framework's control: a plugin gets a reporter for the plugin
+// dispatching it, and cannot ask to report under another plugin's name (accountant/docs/
+// cortex-wiring.md W5.1: "The framework sets Operator. A plugin cannot report under another
+// plugin's name.").
+type OpReporter struct {
+	c        *Context
+	operator string
+	dryRun   bool
+}
+
+// OpReporter captures the plugin being dispatched and its policy (Observing) now, on the request
+// goroutine, so the returned OpReporter's Report method can be called later from any goroutine.
+func (c *Context) OpReporter() OpReporter {
+	return OpReporter{c: c, operator: c.currentPlugin, dryRun: c.currentPolicy == ErrorPolicyObserve}
+}
+
+// Report records ops like Context.ReportOps, under the operator and dry-run state r was built
+// with.
+//
+// Pipeline.Run seals the request's op list right before it hands the list to the accountant. An
+// op reported after the seal (a model call that finished after its request, such as a background
+// summarizer) goes to the accountant's LateOpsAccountant handler, with Call.Detached set. Report
+// returns false when an op was dropped: the accountant has no handler, or the handler refused
+// it. Each dropped op is counted in LateOpsDropped. The zero OpReporter belongs to no request:
+// it reports nothing and returns false.
+func (r OpReporter) Report(ops ...accountant.Operation) bool {
+	if r.c == nil {
+		return false
+	}
+	if len(ops) == 0 {
+		return true
+	}
+	return r.c.appendOps(r.operator, r.dryRun, ops)
+}
+
+func (c *Context) appendOps(operator string, dryRun bool, ops []accountant.Operation) bool {
+	c.opsMu.Lock()
+	if c.opsSealed {
+		late := c.lateOps
+		c.opsMu.Unlock()
+		return lateOps(late, stampOps(operator, dryRun, ops, true))
+	}
+	defer c.opsMu.Unlock()
+	c.reportedOps = append(c.reportedOps, stampOps(operator, dryRun, ops, false)...)
+	return true
+}
+
+// stampOps returns ops with the framework's stamps: Operator when the op left it empty, and
+// DryRun under on_error: observe. detached also sets Call.Detached, on a copy of the Call, so
+// the caller's ModelCall is not changed.
+func stampOps(operator string, dryRun bool, ops []accountant.Operation, detached bool) []accountant.Operation {
+	out := make([]accountant.Operation, 0, len(ops))
+	for _, op := range ops {
+		if op.Operator == "" {
+			op.Operator = operator
+		}
+		if dryRun {
+			op.DryRun = true
+		}
+		if detached && op.Call != nil {
+			call := *op.Call
+			call.Detached = true
+			op.Call = &call
+		}
+		out = append(out, op)
+	}
+	return out
+}
+
+// lateOps hands ops reported after the seal to the accountant's handler, and counts the ones it
+// did not keep in lateOpsDropped. It runs with no lock held: the handler is the accountant's.
+func lateOps(handler func([]accountant.Operation) int, ops []accountant.Operation) bool {
+	kept := 0
+	if handler != nil {
+		kept = handler(ops)
+	}
+	if dropped := len(ops) - kept; dropped > 0 {
+		lateOpsDropped.Add(int64(dropped))
+		slog.Debug("pipeline: context operation reported after the request was accounted; dropped",
+			"operator", ops[0].Operator, "ops", dropped)
+		return false
+	}
+	return true
+}
+
+// LateOpsAccountant is an optional RequestAccountant capability: it books the context operations
+// reported after the request's op list was sealed (Context.OpReporter). A model call that an
+// engine detaches from its request, such as a background summarizer, finishes then, and its cost
+// is real (cortex#2140).
+//
+// Run calls LateOps on the request goroutine, right before it seals the list and calls
+// RequestEnd, so the accountant can read pctx there and keep what it needs. pctx must not be read
+// after LateOps returns. The handler it returns may be nil (nothing to book for this request). It
+// is called from any goroutine, with no pipeline lock held, once for each late Report. It must
+// not block, and it returns how many of the ops it kept; the pipeline counts the rest in
+// LateOpsDropped.
+type LateOpsAccountant interface {
+	LateOps(pctx *Context) func(ops []accountant.Operation) (kept int)
+}
+
+// lateHandler is a's handler for pctx's late ops, or nil when a has no LateOpsAccountant.
+func lateHandler(a RequestAccountant, pctx *Context) func([]accountant.Operation) int {
+	if la, ok := a.(LateOpsAccountant); ok {
+		return la.LateOps(pctx)
+	}
+	return nil
+}
+
+// sealOps closes the op list: Run calls it right before RequestEnd reads ReportedOps. An op
+// reported after it goes to late (see LateOpsAccountant); a nil late drops it.
+func (c *Context) sealOps(late func([]accountant.Operation) int) {
+	c.opsMu.Lock()
+	c.opsSealed = true
+	c.lateOps = late
+	c.opsMu.Unlock()
+}
+
+// lateOpsDropped counts, per process, the ops reported after their request's list was sealed that
+// no LateOpsAccountant kept.
+var lateOpsDropped atomic.Int64
+
+// LateOpsDropped returns how many context operations this process dropped because they were
+// reported after their request was handed to the accountant (OpReporter.Report), and the
+// accountant did not book them: it has no LateOpsAccountant, or the request had no session, or
+// the op was not a spend.
+func LateOpsDropped() int64 { return lateOpsDropped.Load() }
+
+// ReportedOps returns a copy of the ops reported so far, in the order they were reported.
+func (c *Context) ReportedOps() []accountant.Operation {
+	c.opsMu.Lock()
+	defer c.opsMu.Unlock()
+	if len(c.reportedOps) == 0 {
+		return nil
+	}
+	return append([]accountant.Operation(nil), c.reportedOps...)
+}
+
+// SetAccountingThread names the accountant thread for this request, overriding the default rule
+// (core/accounting.ThreadOf: "main", or the subagent id). The context-guru plugin calls it with
+// its own thread split, which it builds from prefix continuity. An empty id is ignored, so a
+// plugin that could not name a thread leaves an earlier choice, or the default, in place.
+func (c *Context) SetAccountingThread(id, parent string) {
+	if id == "" {
+		return
+	}
+	c.accountingThread, c.accountingParent, c.accountingThreadSet = id, parent, true
+}
+
+// AccountingThread returns the thread SetAccountingThread named, with ok false when none did.
+func (c *Context) AccountingThread() (id, parent string, ok bool) {
+	return c.accountingThread, c.accountingParent, c.accountingThreadSet
+}
+
+// SetClientCompaction records that this request is the first one after a client compaction
+// (accountant R55). The context-guru plugin calls it from its thread tracker. The accounting host
+// passes it to the accountant as RequestMeta.Compaction. An empty trigger is ignored, so a plugin
+// that saw no compaction leaves an earlier verdict in place.
+func (c *Context) SetClientCompaction(t accountant.CompactionTrigger) {
+	if t == "" {
+		return
+	}
+	c.clientCompaction = t
+}
+
+// ClientCompaction returns the verdict SetClientCompaction recorded, or "" when none did.
+func (c *Context) ClientCompaction() accountant.CompactionTrigger {
+	return c.clientCompaction
+}
+
+// SetBillingOverride tells the accountant to price this request on mode instead of the client's
+// own credential (BillingSnapshot), because a plugin has replaced the outbound credential with
+// one of its own. inference-router's setAuth calls it with the destination server's own key's
+// mode on every request it routes: that key, not the client's, is what the server actually
+// bills, and BillingSnapshot was taken before setAuth ran (rossoctl/cortex#2074). setAuth never
+// passes an unclassifiable key through as mode == "" — BillingUnknown overrides on purpose there
+// (review finding on #2074's PR) — so the guard below is only for a caller that passes the zero
+// value, which leaves an earlier override, or the client's snapshot, in place. The LAST call
+// before RequestEnd wins, so a request routed more than once is billed on the credential that
+// actually went out.
+//
+// token-exchange and tokenbroker rewrite Authorization too, but to a credential they hold on the
+// CLIENT's behalf, not one of their own — the client still pays for it — so neither calls this.
+func (c *Context) SetBillingOverride(mode accountant.BillingMode) {
+	if mode == "" {
+		return
+	}
+	c.billingOverride, c.billingOverrideSet = mode, true
+}
+
+// BillingOverride returns the mode SetBillingOverride pinned, with ok false when no plugin
+// called it — the common case, where the client's own credential (BillingSnapshot) is the one
+// that reaches the destination unchanged.
+func (c *Context) BillingOverride() (mode accountant.BillingMode, ok bool) {
+	return c.billingOverride, c.billingOverrideSet
+}
+
+// BillingSnapshot returns accountant.BillingFrom(c.Headers) as it stood the FIRST time this pctx
+// was handed to a Pipeline.Run — before any plugin, inbound or outbound, can have rewritten the
+// credential header BillingFrom reads. Computed and cached lazily, so a caller that reaches it
+// before any Run (a test, or a listener that reads it itself) still gets a stable answer: once
+// taken, the snapshot never changes, even if Headers does later.
+//
+// Why it has to be this early: what BillingFrom must see is the CLIENT's credential, and the
+// outbound chain's own plugins replace it before the request leaves — token-exchange, tokenbroker,
+// inference-router's setKey and staticinject all rewrite Authorization. Read after them, the mode
+// would be misclassified (often as "unknown", which drops every saving out of the dollar totals).
+//
+// No shipped listener shares one pctx between chains: extproc builds a fresh one in each of
+// handleInbound, handleInboundBody, handleOutbound and handleOutboundBody; reverseproxy runs only
+// the inbound chain and forwardproxy only the outbound one. Pipeline.Run still calls this on every
+// direction's Pipeline, so a listener that did run both chains on one pctx would get the
+// snapshot from the first Run, before an inbound rewrite (jwt-validation's placeholder_mode) too.
+func (c *Context) BillingSnapshot() accountant.Billing {
+	if !c.billingSet {
+		c.billing, c.billingSet = accountant.BillingFrom(c.Headers), true
+	}
+	return c.billing
+}

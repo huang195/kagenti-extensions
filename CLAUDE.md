@@ -1,340 +1,142 @@
-# CLAUDE.md - Kagenti Extensions
-
-This file provides context for Claude (AI assistant) when working with the `kagenti-extensions` monorepo.
-
-## AI Assistant Instructions
-
-- **Use `Assisted-By` for attribution** — never add `Co-Authored-By`, `Generated with Claude Code`, or similar trailers. See [Commit Attribution Policy](#commit-attribution-policy) below.
-
-## Repository Overview
-
-**kagenti-extensions** contains Kubernetes security extensions for the [Kagenti](https://github.com/kagenti/kagenti) ecosystem. It provides **zero-trust authentication** for Kubernetes workloads through transparent token exchange and dynamic Keycloak client registration using SPIFFE/SPIRE identities.
-
-The sidecar injection webhook lives in a separate repo: [kagenti/kagenti-operator](https://github.com/kagenti/kagenti-operator).
-
-**GitHub:** `github.com/kagenti/kagenti-extensions`
-**Container registry:** `ghcr.io/kagenti/kagenti-extensions/<image-name>`
-**License:** Apache 2.0
-
-## Top-Level Directory Structure
-
-```
-kagenti-extensions/
-├── authbridge/               # Authentication bridge components
-│   ├── authlib/              #   Shared auth building blocks (Go module)
-│   │   ├── validation/       #     JWKS-backed JWT verifier
-│   │   ├── exchange/         #     RFC 8693 token exchange client
-│   │   ├── cache/            #     SHA-256 keyed token cache
-│   │   ├── bypass/           #     Path pattern matcher
-│   │   ├── spiffe/           #     SPIFFE credential sources
-│   │   ├── routing/          #     Host-to-audience router
-│   │   ├── auth/             #     HandleInbound + HandleOutbound composition
-│   │   └── config/           #     Mode presets, YAML config, validation
-│   ├── cmd/authbridge/       #   Unified binary — 3 modes, 1 codebase
-│   │   ├── listener/         #     Protocol adapters (ext_proc, ext_authz, forward/reverse proxy)
-│   │   ├── entrypoint.sh     #     Envoy + authbridge process supervision
-│   │   └── Dockerfile        #     Combined Envoy + authbridge image
-│   ├── authproxy/            #   [DEPRECATED] Old Envoy + ext-proc sidecar
-│   │   ├── go-processor/     #     [DEPRECATED] Use cmd/authbridge instead
-│   │   ├── quickstart/       #     Standalone demo (no SPIFFE)
-│   │   └── k8s/              #     Standalone K8s manifests
-│   ├── client-registration/  #   Keycloak auto-registration (Python)
-│   ├── spiffe-helper/        #   SPIFFE helper Dockerfile (fetches JWT-SVIDs from SPIRE)
-│   ├── demos/                #   Demo scenarios (weather-agent, github-issue, webhook, single-target, multi-target)
-│   └── keycloak_sync.py      #   Declarative Keycloak sync tool
-├── tests/                    # Python tests (client-registration, keycloak_sync)
-├── .github/
-│   ├── workflows/            # CI/CD (ci.yaml, build.yaml, security-scans, scorecard, spellcheck)
-│   └── ISSUE_TEMPLATE/       # Bug report, feature request, epic templates
-├── .pre-commit-config.yaml   # Pre-commit hooks (trailing whitespace, go fmt/vet, ruff)
-└── CLAUDE.md                 # This file
-```
-
-## Major Components
-
-### 1. AuthProxy (Go)
-
-An **Envoy proxy with a gRPC external processor** that provides transparent traffic interception for both inbound JWT validation and outbound OAuth 2.0 token exchange (RFC 8693).
-
-**Location:** `authbridge/authproxy/`
-**Language:** Go 1.24
-**Detailed guide:** [`authbridge/CLAUDE.md`](authbridge/CLAUDE.md)
-
-**Core components:**
-- `go-processor/main.go` — gRPC ext-proc server (inbound JWT validation, outbound token exchange)
-- `init-iptables.sh` — Traffic interception setup (Istio ambient mesh compatible)
-- `Dockerfile.{envoy,init}` — Container images
-
-**Ports:** 15123 (outbound), 15124 (inbound), 9090 (ext-proc), 9901 (admin)
-
-### 2. Client Registration (Python)
-
-A Python script that **automatically registers Kubernetes workloads as Keycloak OAuth2 clients** using their SPIFFE identity.
-
-**Location:** `authbridge/client-registration/`
-**Language:** Python 3.12
-**Detailed guide:** [`authbridge/CLAUDE.md`](authbridge/CLAUDE.md)
-
-**Flow:** Reads SPIFFE ID from JWT, registers client in Keycloak, writes secret to `/shared/client-secret.txt`
-
-## How the Components Work Together
-
-The kagenti-operator (in a separate repo) injects AuthBridge sidecars into workload pods. Once injected, the sidecars work together:
-
-```
-         ┌────────────────────────────────────┐
-         │            WORKLOAD POD            │
-         │                                    │
-         │  proxy-init (init) ─► iptables     │
-         │                                    │
-         │  spiffe-helper ──► SPIRE Agent     │
-         │       │ writes JWT SVID            │
-         │       ▼                            │
-         │  client-registration ──► Keycloak  │
-         │       │ writes client secret       │
-         │       ▼                            │
-         │  envoy-proxy (+ go-processor)      │
-         │    - Inbound: JWT validation       │
-         │    - Outbound: token exchange       │
-         │       │                            │
-         │  Your Application                  │
-         └────────────────────────────────────┘
-```
-
-## Unified AuthBridge Binary
-
-The `cmd/authbridge/` directory contains a unified binary that replaces three separate
-codebases (go-processor, waypoint, klaviger) with a single binary supporting three modes:
-
-| Mode | Interception | Listeners | Use Case |
-|------|-------------|-----------|----------|
-| `envoy-sidecar` | Envoy iptables + ext_proc | gRPC ext_proc on :9090 | Sidecar per agent pod |
-| `waypoint` | Istio ambient + ext_authz | gRPC ext_authz + HTTP forward proxy | Shared service |
-| `proxy-sidecar` | Reverse proxy + forward proxy | HTTP reverse proxy + forward proxy | Sidecar without Envoy |
-
-**Go modules:**
-- `authbridge/authlib/` — pure library, no protocol deps (validation, exchange, cache, bypass, spiffe, routing, auth, config)
-- `authbridge/cmd/authbridge/` — binary + listeners, imports authlib + gRPC/Envoy deps
-- `authbridge/go.work` — workspace linking both modules for local development
-
-**Config format:** YAML with `${ENV_VAR}` expansion, mode presets, and startup validation.
-Supports `keycloak_url` + `keycloak_realm` derivation for operator compatibility.
-
-**Image:** `ghcr.io/kagenti/kagenti-extensions/authbridge-unified` — Envoy + authbridge
-in one container (drop-in replacement for `envoy-with-processor`).
-
-## CI/CD Workflows
-
-| Workflow | Trigger | Purpose |
-|----------|---------|---------|
-| `ci.yaml` | PR to main/release-* | Go fmt, vet, build, test for authproxy, authlib, and cmd/authbridge; Python tests |
-| `build.yaml` | Tag push (`v*`) or manual | Multi-arch Docker builds for: client-registration, auth-proxy, proxy-init, envoy-with-processor, authbridge, authbridge-unified, demo-app |
-| `security-scans.yaml` | PR to main | Dependency review, shellcheck, YAML lint, Hadolint, Bandit, Trivy, CodeQL |
-| `scorecard.yaml` | Weekly / push to main | OpenSSF Scorecard security health metrics |
-| `spellcheck_action.yml` | PR | Spellcheck on markdown files |
-
-### PR Title Convention
-
-PRs must follow **conventional commits** format:
-
-```
-<type>: <Subject starting with uppercase>
-```
-
-Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
-
-## Container Images
-
-All images are pushed to `ghcr.io/kagenti/kagenti-extensions/`:
-
-| Image | Source | Description |
-|-------|--------|-------------|
-| **`authbridge-unified`** | **`authbridge/cmd/authbridge/Dockerfile`** | **Unified Envoy + authbridge binary (recommended)** |
-| `envoy-with-processor` | `authbridge/authproxy/Dockerfile.envoy` | [DEPRECATED] Envoy + go-processor ext-proc |
-| `proxy-init` | `authbridge/authproxy/Dockerfile.init` | Alpine + iptables init container |
-| `client-registration` | `authbridge/client-registration/Dockerfile` | Python Keycloak client registrar |
-| `spiffe-helper` | `authbridge/spiffe-helper/Dockerfile` | Fetches SPIFFE credentials from SPIRE |
-| `authbridge` | `authbridge/authproxy/Dockerfile.authbridge` | [DEPRECATED] Combined sidecar (old architecture) |
-| `auth-proxy` | `authbridge/authproxy/Dockerfile` | Example pass-through proxy (for demos) |
-| `demo-app` | `authbridge/authproxy/quickstart/demo-app/Dockerfile` | Demo target service |
-
-## Pre-commit Hooks
-
-Install: `pre-commit install`
-
-Hooks:
-- `trailing-whitespace`, `end-of-file-fixer`, `check-added-large-files` (max 1024KB), `check-yaml`, `check-json`, `check-merge-conflict`, `mixed-line-ending`
-- `ai-assisted-by-trailer` — Rewrites `Co-Authored-By` to `Assisted-By` (commit-msg stage)
-- `ruff`, `ruff-format` — Python linting/formatting on `authbridge/` files
-- `go-fmt`, `go-vet` — Runs on `authbridge/authproxy/` Go files
-
-## Languages and Tech Stack
-
-| Area | Technology |
-|------|------------|
-| AuthProxy ext-proc | Go 1.24, envoy-control-plane, lestrrat-go/jwx |
-| Client Registration | Python 3.12, python-keycloak, PyJWT |
-| Proxy | Envoy 1.28 |
-| Traffic interception | iptables (via init container) |
-| Identity | SPIFFE/SPIRE (JWT-SVIDs) |
-| Auth provider | Keycloak (OAuth2/OIDC, token exchange RFC 8693) |
-| Packaging | Docker |
-| CI | GitHub Actions |
-
-## External Dependencies and Services
-
-| Service | Required | Purpose |
-|---------|----------|---------|
-| Kubernetes | Yes | Target platform (v1.25+ recommended) |
-| [kagenti-operator](https://github.com/kagenti/kagenti-operator) | Yes | Injects AuthBridge sidecars into workload pods |
-| Keycloak | Yes | OAuth2/OIDC provider, token exchange |
-| SPIRE | Optional | SPIFFE identity (JWT-SVIDs) for workloads |
-
-## ConfigMaps and Secrets Expected at Runtime
-
-When the operator injects sidecars, the target namespace needs these resources:
-
-| Resource | Kind | Used by | Keys |
-|----------|------|---------|------|
-| `authbridge-config` | ConfigMap | client-registration, envoy-proxy (ext-proc) | `KEYCLOAK_URL`, `KEYCLOAK_REALM`, `PLATFORM_CLIENT_IDS` (optional), `TOKEN_URL` (optional, derived from KEYCLOAK_URL+KEYCLOAK_REALM), `ISSUER` (optional, derived or explicit for split-horizon DNS), `DEFAULT_OUTBOUND_POLICY` (optional, defaults to `passthrough`). Inbound audience validation uses `CLIENT_ID` from `/shared/client-id.txt`. Target audience and scopes are configured per-route in `authproxy-routes`. |
-| `keycloak-admin-secret` | Secret | client-registration | `KEYCLOAK_ADMIN_USERNAME`, `KEYCLOAK_ADMIN_PASSWORD` |
-| `authproxy-routes` | ConfigMap (optional) | envoy-proxy (ext-proc) | `routes.yaml` -- per-host token exchange rules (see authbridge/CLAUDE.md for format) |
-| `spiffe-helper-config` | ConfigMap | spiffe-helper | SPIFFE helper configuration file |
-| `envoy-config` | ConfigMap | envoy-proxy | Envoy YAML configuration |
-
-**Note:** `authproxy-routes` is optional. Without it, all outbound traffic passes through unchanged (the default policy is `passthrough`). Only create it when the agent needs to call services that require token exchange. Set `DEFAULT_OUTBOUND_POLICY: "exchange"` in `authbridge-config` to restore the legacy behavior.
-
-## Common Development Tasks
-
-### Building Everything Locally
-
-```bash
-# AuthProxy images
-cd authbridge/authproxy && make build-images
-
-# Client registration (no separate build needed, uses Dockerfile directly)
-```
-
-### Running the Full Demo
-
-1. Set up a Kind cluster with SPIRE + Keycloak (use [Kagenti Ansible installer](https://github.com/kagenti/kagenti/blob/main/docs/install.md))
-2. Deploy the webhook via [kagenti-operator](https://github.com/kagenti/kagenti-operator)
-3. See the [AuthBridge demos index](authbridge/demos/README.md) for a recommended learning path:
-   - **Getting started**: `authbridge/demos/weather-agent/demo-ui.md` (inbound validation, UI deployment)
-   - **Full flow**: `authbridge/demos/github-issue/demo-ui.md` (token exchange + scope-based access)
-   - **Webhook internals**: `authbridge/demos/webhook/README.md`
-   - **Manual deployment**: `authbridge/demos/single-target/demo.md`
-
-### Adding a New Component Image to CI
-
-1. Add entry to `.github/workflows/build.yaml` matrix (`image_config` array)
-2. Provide `name`, `context`, and `dockerfile` fields
-3. Image will be pushed to `ghcr.io/kagenti/kagenti-extensions/<name>`
-
-## Code Style and Conventions
-
-### Go Code (AuthProxy)
-- Use `go fmt` (enforced by pre-commit and CI)
-- Use `go vet` (enforced by pre-commit and CI)
-
-### Python Code (client-registration)
-- Python 3.12+ syntax (type hints with `str | None`)
-- Dependencies in `requirements.txt` (version-pinned, e.g. `python-keycloak==5.3.1`)
-
-### Kubernetes Manifests
-- Example deployment YAMLs in `authbridge/demos/*/k8s/`
-
-### Shell Scripts
-- `set -euo pipefail` (strict mode)
-- Extensive inline documentation (especially `init-iptables.sh`)
-
-## Important Cross-Component Relationships
-
-1. **UID/GID Sync:** The `client-registration` Dockerfile creates a user with UID/GID 1000. The operator's webhook sets `runAsUser: 1000` / `runAsGroup: 1000` when injecting the client-registration container. These MUST match. In combined mode (`authbridge` container), everything runs as UID 1337 instead.
-
-2. **Envoy Proxy UID:** Envoy runs as UID 1337. The `proxy-init` iptables rules exclude this UID from redirection to prevent loops. The combined `authbridge` container also runs as UID 1337.
-
-3. **Shared Volume Contract:** The sidecars communicate through shared volumes:
-   - `/opt/jwt_svid.token` — spiffe-helper writes, client-registration reads
-   - `/shared/client-id.txt` — client-registration writes, envoy-proxy reads
-   - `/shared/client-secret.txt` — client-registration writes, envoy-proxy reads
-
-4. **Port Coordination:** Envoy listens on 15123 (outbound) and 15124 (inbound). The ext-proc listens on 9090. The `proxy-init` iptables rules redirect to these ports.
-
-## Gotchas and Known Issues
-
-1. **One Go module:** The repo has a single Go module at `authbridge/authproxy/go.mod` (Go 1.24).
-
-2. **Avoid committing venvs:** Virtual environment directories (e.g. `authbridge/authproxy/quickstart/venv/`) should be gitignored (the repo's `.gitignore` has a `venv` pattern). Do not create and commit new virtual environments under version control.
-
-3. **Envoy config not embedded:** The envoy-proxy sidecar mounts `envoy-config` ConfigMap at `/etc/envoy`. This ConfigMap must exist in the target namespace before workloads are created.
-
-4. **Outbound policy is passthrough by default:** The go-processor defaults to passing outbound traffic through unchanged. Token exchange only happens for hosts explicitly listed in the `authproxy-routes` ConfigMap. Target audience and scopes are configured per-route in `authproxy-routes`.
-
-5. **Route host patterns use short service names:** The `host` field in `authproxy-routes` matches against the HTTP `Host` header, which is typically just the short Kubernetes service name (e.g., `github-tool-mcp`), not the FQDN. Glob patterns (`*`) are supported but the most common case is a plain service name.
-
-## DCO Sign-Off (Mandatory)
-
-All commits **must** include a `Signed-off-by` trailer (Developer Certificate of Origin).
-Always use the `-s` flag when committing:
+# CLAUDE.md - Cortex
+
+**cortex** gives agent workloads zero-trust token management with no application code
+changes: SPIFFE/SPIRE workload identity, inbound JWT validation, and outbound OAuth 2.0
+token exchange (RFC 8693). It runs as a sidecar that
+[rossoctl/operator](https://github.com/rossoctl/operator) injects, and as a laptop
+service that `scripts/install.sh` installs. **The laptop service is the priority.**
+
+Start with [`core/README.md`](core/README.md) (packages), [`cmd/README.md`](cmd/README.md)
+(binaries, modes, ports), [`docs/README.md`](docs/README.md) (reference index) and
+[`CONTRIBUTING.md`](CONTRIBUTING.md) (build, test, lint, PR titles).
+
+## Work in your own git worktree
+
+Several Claude Code sessions run against this repo at once. A shared working tree lets one
+session's `git checkout` rewrite another's files. If this session did not start in its own
+worktree, run this from the top-level checkout before you start:
 
 ```sh
-git commit -s -m "feat: Add new feature"
+git fetch https://github.com/rossoctl/cortex.git main:refs/base/<topic>
+git worktree add .claude/worktrees/<topic> -b <branch> refs/base/<topic>
+git diff --no-index CLAUDE.md .claude/worktrees/<topic>/CLAUDE.md
 ```
 
-This adds a line like `Signed-off-by: Your Name <your@email.com>` to the commit message.
-PRs without DCO sign-off will fail CI checks. To retroactively sign-off existing commits:
+- Put the worktree under `.claude/worktrees/`. The session then loads only one copy of
+  this file: the top-level copy. Where the `diff` shows a difference, follow the worktree's
+  lines.
+- Fetch into `refs/base/<topic>`. Do not branch from `FETCH_HEAD`, because other sessions
+  overwrite it. Do not use `refs/worktree/`, because git reserves that namespace.
+- Stay in the worktree. Do not change the top-level checkout.
+- If `worktree add -b` fails, run `git worktree list`. A live worktree on that branch
+  means another session holds it: pick another name. No worktree means a leftover branch.
+- Teardown, from the top-level checkout: `git worktree remove .claude/worktrees/<topic>`,
+  then `git branch -d <branch>`, then `git update-ref -d refs/base/<topic>`. If `-d` says
+  *not fully merged*, update `main` first. Use `-D` only to discard work.
 
-```sh
-git rebase --signoff main
-```
+**Worktrees do not isolate the running Cortex.** All sessions share one
+`~/.cortex/config.yaml` and one proxy on `:47600`, and every session's `HTTPS_PROXY`
+points at that proxy. `cortex service restart` and `make dev-install` restart the proxy and
+cut every attached session. `cortex setup`, `cortex service install` and
+`scripts/install.sh` (which runs `agentop setup`) can restart it when they have something
+to change. Coordinate before you run any of them.
 
-## Orchestration
+## Commits and PRs
 
-This repo includes orchestrate skills for enhancing related repositories.
-Run `/orchestrate <repo-url>` to start.
+- Sign off every commit (`git commit -s`). CI fails a PR without `Signed-off-by`.
+- End commit messages and PR bodies with
+  `Assisted-By: Claude (Anthropic AI) <noreply@anthropic.com>`. Never add
+  `Co-Authored-By`, `Made-with` or `Generated with Claude Code` lines.
+- PR title: `<Prefix>: <Subject starting with uppercase>`. Prefixes are in
+  [CONTRIBUTING.md](CONTRIBUTING.md#pr-title-convention).
 
-| Skill | Description |
-|-------|-------------|
-| `orchestrate` | Entry point — scan, plan, execute phases |
-| `orchestrate:scan` | Assess repo structure, CI, security gaps |
-| `orchestrate:plan` | Create phased enhancement plan |
-| `orchestrate:precommit` | Add pre-commit hooks and linting |
-| `orchestrate:tests` | Add test infrastructure |
-| `orchestrate:ci` | Add CI/CD workflows |
-| `orchestrate:security` | Add security governance files |
-| `orchestrate:replicate` | Bootstrap skills into target repo |
-| `orchestrate:review` | Review all orchestration PRs before merge |
+## Naming: Cortex is the product, AuthBridge is the sidecar
 
-Skills management:
+The renames Kagenti → Rossoctl and abctl → agentop are complete. A new `kagenti` or `abctl`
+string outside `docs/superpowers/` (old records there are frozen, but
+new plans and specs still go there) is a mistake. The exceptions are code that removes a
+pre-rename binary, and the v0.4 file name `kagenti-extensions_<ver>_checksums.txt` that
+install-stats still counts.
 
-| Skill | Description |
-|-------|-------------|
-| `skills` | Skills router — create, validate, scan |
-| `skills:write` | Create or edit skills with proper structure |
-| `skills:validate` | Validate skill format and naming |
-| `skills:scan` | Audit repo for skill gaps |
+The commands are now top-level `cortex` commands - `cortex doctor`, `cortex import`,
+`cortex serve` - so new text says `cortex <command>`, not `agentop <command>`.
+`agentop` stays as the name of the shim that execs `cortex`, and as a frozen name on
+disk (`~/.cortex/agentop-config.yaml`, `AGENTOP_*`, the released tarball, the rc-file
+markers); those keep it.
 
-## Commit Attribution Policy
+AuthBridge → Cortex is partial on purpose. Say **Cortex** for the product and its binaries
+(`cortex`, `cortex-envoy`, `cortex-cpex`). Say **AuthBridge** for the injected sidecar
+component and for these artifacts, which other systems address by name. **Do not rename
+them:**
 
-When creating git commits, do NOT use `Co-Authored-By` trailers for AI attribution.
-Instead, use `Assisted-By` to acknowledge AI assistance without inflating contributor stats:
+| Frozen name | Why |
+|---|---|
+| `authbridge`, `authbridge-envoy`, `authbridge-lite`, `authbridge-cpex` | Image names. The operator selects images by name |
+| `authbridge-proxy` (container name) | The operator's `AuthBridgeProxyContainerName`. The binary inside is `cortex` |
+| `x-authbridge-direction`, `x-authbridge-secret` | Wire protocol |
+| `AUTHBRIDGE_*` | Env vars that users can have set |
+| `authbridge-config{,-<agent>}`, `authbridge-runtime{,-config,-mtls}`, `authproxy-routes` | ConfigMaps that the operator creates and mounts |
+| `/etc/authbridge/config.yaml` | The operator's volume spec |
+| `abph_` | Credential-handle prefix, on the wire |
+| `Spec.AuthBridgeMode`, `rossoctl.io/authbridge-mode` | The operator's CRD field and annotation. A rename needs coordinated PRs in two repos |
 
-    Assisted-By: Claude (Anthropic AI) <noreply@anthropic.com>
+`authbridge-proxy` also survives where code stops, removes or adopts a v0.7.0 install.
 
-Never add `Co-authored-by`, `Made-with`, or similar trailers that GitHub parses as co-authorship.
+## Nested CLAUDE.md files
 
-### PR Bodies
+They load when you read a file in their directory, but not when you only `grep` there.
+Read the file before you change code in its directory:
 
-PR descriptions should end with the same `Assisted-By` trailer:
+| File | Covers |
+|---|---|
+| [`core/plugins/CLAUDE.md`](core/plugins/CLAUDE.md) | Inbound JWT validation, outbound token exchange, route resolver, credential files |
+| [`core/listener/vmcontrol/CLAUDE.md`](core/listener/vmcontrol/CLAUDE.md) | The MOCA SBX VM control channel |
+| [`deploy/proxy-init/CLAUDE.md`](deploy/proxy-init/CLAUDE.md) | `init-iptables.sh` |
+| [`.github/CLAUDE.md`](.github/CLAUDE.md) | CI workflows, container images, release binaries |
 
-    Assisted-By: Claude (Anthropic AI) <noreply@anthropic.com>
+## Rules that break silently
 
-Do not use `🤖 Generated with [Claude Code](https://claude.com/claude-code)` or similar.
+- **Plugins are opt-in build tags.** Each plugin is in `core/plugins/all/plugins_<name>.go`
+  behind `//go:build include_plugin_<name>`. A build with no `-tags` rejects every config.
+  Tag sets come from [`scripts/profile-tags`](scripts/profile-tags/).
+  A profile can also carry a driver, `include_driver_<name>`, for one host's control
+  protocol: `hostegress` alone carries `moca` ([`core/listener/vmcontrol`](core/listener/vmcontrol/CLAUDE.md)).
+- **Plugin contracts** are in [`docs/plugin-reference.md`](docs/plugin-reference.md). Read it
+  before you add or change a plugin: body capabilities (`WritesResponseBody` controls SSE
+  streaming), `MetricsProvider` forwarding through `configuredPlugin`, and `IsAction`
+  classification.
+- **`core/` is consumed outside this repo.** Removing exported API there is a cross-repo
+  change.
+- **The session API (`:9094`, `:47601` on a laptop) has no authentication**, and its
+  payloads hold raw prompts and completions. Before you change `core/sessionapi/`,
+  `core/session/` or what a listener records, read [`docs/session-api.md`](docs/session-api.md).
+  `DELETE` does not clear the accountant's per-session state. The context-guru plugin
+  erases its own (`pipeline.SessionEraser`, #1962); see that doc for what it keeps.
+- **`listener.egress_allow_hosts` covers the forward proxy only.** The transparent listener
+  and extproc do not consult it.
+- **Memory changes:** measure `cortex` both as the proxy and as `cortex observe`
+  — one binary now runs both — and remember that RSS is not heap.
+- **Config hot-reload** does not apply every field. `validateReloadable` in
+  `core/reloader/reloader.go` lists the fields that need a restart.
 
-A `commit-msg` hook in `scripts/hooks/commit-msg` enforces this automatically for commits.
-Install it via pre-commit:
+## Checks before you push
 
-```sh
-pre-commit install --hook-type pre-commit --hook-type commit-msg
-```
+- Go: from each module that you touched, run `GOWORK=off go vet ./...` and `gofmt -l .`.
+  Give `gofmt` a path: a bare `gofmt -l` reads stdin and exits 0.
+  Of the two, only `vet` is a CI gate: CI's `go fmt` rewrites files and exits 0.
+- If a change deletes a package or the last import of a dependency, run
+  `go mod tidy -diff` in every module. CI gates on it.
+- **The agentop commands are in `cmd/agentop/cli`, and `cortex` links them**, so
+  `cortex <command>` and `agentop <sub>` are one code path; `cmd/agentop` itself is
+  a shim that execs `cortex`. A change under `cmd/agentop/` changes the `cortex`
+  binary: build and test `cmd/cortex` as well. `cmd/cortex/go.mod` replaces
+  `github.com/rossoctl/cortex/cmd/agentop` with `../agentop`, which is what `GOWORK=off`
+  builds resolve it through.
+- `cmd/agentop/cli` tests are slow. While you work, run
+  `scripts/dev/go-test-shards.sh -short cmd/agentop/cli`. Before you push, run the full
+  commands in [CONTRIBUTING.md](CONTRIBUTING.md).
+- Tests wait on events, not on the clock. Read
+  [Tests and time](CONTRIBUTING.md#tests-and-time) before you write a test that waits.
+  Mutation-check each fix: put the bug back and see the test fail.
+- Log with `log/slog`.
+- `deploy/proxy-init/init-iptables.sh` is `set -e` only. Do not add `pipefail`.

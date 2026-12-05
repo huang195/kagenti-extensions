@@ -5,6 +5,15 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "W"]
 
+[tool.ruff.lint.per-file-ignores]
+# PromQL expressions and Grafana panel JSON read no better wrapped, and wrapping risks a
+# silent character change in a query string or long doc comment.
+"deploy/central/base/grafana/gen_dashboards.py" = ["E501"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"

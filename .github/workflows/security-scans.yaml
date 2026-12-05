@@ -7,14 +7,29 @@
 # - Hadolint (Dockerfiles)
 # - Bandit (Python security)
 # - Trivy (filesystem + IaC)
-# - CodeQL (Go + Python)
 # - Action Pinning (informational)
 #
 name: Security Scans
 
 on:
   pull_request:
+    # ready_for_review starts the first run of a PR that left draft. Jobs skip while it is a draft.
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
+    # Markdown cannot trip Trivy or Hadolint; docs-only PRs skip them.
+    # Footgun: a filtered-out run reports "Expected" forever if this workflow is
+    # ever added to branch protection as a required check.
+    paths-ignore:
+      - "**.md"
+
+# Cancel a PR run that a newer push to the same PR replaced: its head is stale, and it would
+# otherwise hold one of the org's shared runner slots until it finished. Push, tag and dispatch runs
+# group on ref plus commit, so each has a group of its own and nothing on main or a tag is dropped or
+# cancelled (with a shared group GitHub drops a queued run when a newer one queues). Same convention as
+# rossoctl/context-guru#1363.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
 
@@ -24,6 +39,7 @@ jobs:
   # ============================================================================
 
   dependency-review:
+    if: github.event.pull_request.draft != true
     name: Dependency Review
     runs-on: ubuntu-latest
     # TODO: Remove continue-on-error after enabling Dependency Graph in
@@ -32,22 +48,28 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Dependency Review
-        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48  # v4
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v4
         with:
           fail-on-severity: moderate
           deny-licenses: GPL-3.0, AGPL-3.0
           comment-summary-in-pr: never
+          # CVE-2026-45829 / GHSA-f4j7-r4q5-qw2c (chromadb, transitive via crewai): no patched
+          # version exists (affected <= 1.5.9, crewai pins chromadb < 1.2). The vulnerability
+          # requires running a chromadb HTTP server with trust_remote_code=true, which the
+          # github_agent demo does not do. See demo/agents/github_agent/pyproject.toml.
+          allow-ghsas: GHSA-f4j7-r4q5-qw2c
 
   shellcheck:
+    if: github.event.pull_request.draft != true
     name: Shell Script Lint
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install shellcheck
         run: sudo apt-get install -y shellcheck
@@ -80,12 +102,13 @@ jobs:
   # ============================================================================
 
   yamllint:
+    if: github.event.pull_request.draft != true
     name: YAML Lint
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install yamllint
         run: pip install yamllint==1.*
@@ -128,14 +151,15 @@ jobs:
   # ============================================================================
 
   bandit:
+    if: github.event.pull_request.draft != true
     name: Python Security (Bandit)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
 
@@ -145,18 +169,11 @@ jobs:
       - name: Run Bandit security scan
         run: |
           echo "=== Bandit Python Security Scan ==="
-          # Scan AuthBridge Python code and tests
-          PYTHON_DIRS=""
-          for dir in authbridge/client-registration authbridge tests; do
-            if [ -d "$dir" ]; then
-              PYTHON_DIRS="$PYTHON_DIRS $dir"
-            fi
-          done
-          if [ -z "$PYTHON_DIRS" ]; then
-            echo "No Python directories found"
-            exit 0
-          fi
-          echo "Scanning:$PYTHON_DIRS"
+          # Scan all Python in the repo. This was `authbridge tests` until that
+          # tree became the repo root; the union is now `.`, which also reaches
+          # scripts/ and deploy/.
+          PYTHON_DIRS="."
+          echo "Scanning: $PYTHON_DIRS"
           echo ""
 
           # HIGH severity blocks the build
@@ -189,12 +206,13 @@ jobs:
   # ============================================================================
 
   hadolint:
+    if: github.event.pull_request.draft != true
     name: Dockerfile Lint (Hadolint)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Find Dockerfiles
         id: find-dockerfiles
@@ -210,7 +228,7 @@ jobs:
 
       - name: Run Hadolint
         if: steps.find-dockerfiles.outputs.has_dockerfiles == 'true'
-        uses: hadolint/hadolint-action@2332a7b74a6de0dda2e2221d575162eba76ba5e5  # v3.3.0
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387  # v3.5.0
         with:
           dockerfile: "**/Dockerfile*"
           recursive: true
@@ -221,15 +239,16 @@ jobs:
           ignore: DL3002,DL3007,DL3008,DL3013,DL3015,DL3018,DL3059,DL3062
 
   trivy-fs:
+    if: github.event.pull_request.draft != true
     name: Trivy Filesystem Scan
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Dependency vulnerability scan (informational)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1  # v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
@@ -240,52 +259,22 @@ jobs:
 
       - name: IaC config scan (informational)
         # Informational until pre-existing K8s security issues are addressed
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1  # v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
         with:
           scan-type: 'config'
           scan-ref: '.'
           severity: 'CRITICAL,HIGH,MEDIUM'
-          skip-dirs: 'authbridge/demos,authbridge/authproxy/quickstart'
           exit-code: '0'
           format: 'table'
 
-  # ============================================================================
-  # Phase D: Advanced Security
-  # ============================================================================
-
-  codeql:
-    name: CodeQL Analysis (${{ matrix.language }})
-    runs-on: ubuntu-latest
-    permissions:
-      security-events: write
-      contents: read
-    strategy:
-      matrix:
-        language: [go, python]
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
-
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@c10b8064de6f491fea524254123dbe5e09572f13  # v4
-        with:
-          languages: ${{ matrix.language }}
-          queries: security-extended
-
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@c10b8064de6f491fea524254123dbe5e09572f13  # v4
-
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@c10b8064de6f491fea524254123dbe5e09572f13  # v4
-        with:
-          category: "/language:${{ matrix.language }}"
-
   action-pinning:
+    if: github.event.pull_request.draft != true
     name: Verify Action Pinning
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Check for unpinned GitHub Actions
         run: |

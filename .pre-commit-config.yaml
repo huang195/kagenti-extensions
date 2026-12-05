@@ -3,7 +3,11 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        # The plans embed unified diffs, whose blank context lines are a lone space.
+        # Golden files hold exact output bytes. A fixer must not change them.
+        exclude: ^docs/superpowers/plans/|\.golden$
       - id: end-of-file-fixer
+        exclude: \.golden$
       - id: check-added-large-files
         args: ['--maxkb=1024']
       - id: check-yaml
@@ -20,27 +24,28 @@ repos:
         entry: scripts/hooks/commit-msg
         language: script
         stages: [commit-msg]
+      - id: check-doc-links
+        name: Check relative Markdown links and anchors
+        entry: python3 scripts/dev/check-doc-links.py
+        language: system
+        files: \.md$
+        pass_filenames: false
+        always_run: true
+      - id: check-test-timing
+        name: Check Go tests for sleeps, polls and real-time bounds
+        entry: python3 scripts/dev/check-test-timing.py
+        language: system
+        files: _test\.go$
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.9.10
     hooks:
+      # `files: ^authbridge/` until that tree became the repo root. Inverted to an
+      # exclude rather than dropped: the root tests/ tree was never in scope and
+      # does not lint or format clean, so dropping the filter would fail the hook
+      # on pre-existing findings. Widening to cover tests/ is a separate change.
       - id: ruff
         args: ['--fix']
-        files: ^authbridge/
+        exclude: ^tests/
       - id: ruff-format
-        files: ^authbridge/
-
-  - repo: local
-    hooks:
-      - id: go-fmt-authproxy
-        name: go-fmt (AuthProxy)
-        entry: bash -c 'cd authbridge/authproxy && go fmt ./...'
-        language: system
-        files: ^authbridge/authproxy/.*\.go$
-        pass_filenames: false
-      - id: go-vet-authproxy
-        name: go-vet (AuthProxy)
-        entry: bash -c 'cd authbridge/authproxy && go vet ./...'
-        language: system
-        files: ^authbridge/authproxy/.*\.go$
-        pass_filenames: false
+        exclude: ^tests/

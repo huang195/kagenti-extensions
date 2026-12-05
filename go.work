@@ -1,0 +1,11 @@
+go 1.26.10
+
+use (
+	./core
+	./cmd/agentop
+	./cmd/cortex-envoy
+	./cmd/cortex
+	./scripts/profile-tags
+	./scripts/readme-demo
+	./core/storage/redis
+)

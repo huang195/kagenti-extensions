@@ -130,18 +130,24 @@ func (t *traceConn) Write(b []byte) (int, error) {
 // inbound body the gateway sent. The writeLoop closes the origin conn when
 // this read fails, so the error string names the flake's cause.
 type traceBody struct {
-	rc io.ReadCloser
+	rc   io.ReadCloser
+	tag  string
+	read int
 }
 
 func (b *traceBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	if err != nil {
-		fmt.Printf("TRACEBODY read error: %v (already read n=%d)\n", err, n)
+		fmt.Printf("TRACEBODY %s read error: %v (total read %d)\n", b.tag, err, b.read)
 	}
+	b.read += n
 	return n, err
 }
 
-func (b *traceBody) Close() error { return b.rc.Close() }
+func (b *traceBody) Close() error {
+	fmt.Printf("TRACEBODY %s close (total read %d)\n", b.tag, b.read)
+	return b.rc.Close()
+}
 
 // traceRT wraps the egress's upstream transport so its request body is a traceBody.
 type traceRT struct {
@@ -149,10 +155,13 @@ type traceRT struct {
 }
 
 func (t *traceRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	tag := req.Method + " " + req.Host + req.URL.Path
 	if req.Body != nil {
-		req.Body = &traceBody{rc: req.Body}
+		req.Body = &traceBody{rc: req.Body, tag: tag}
 	}
-	return t.rt.RoundTrip(req)
+	resp, err := t.rt.RoundTrip(req)
+	fmt.Printf("TRACERT %s roundtrip done: err=%v\n", tag, err)
+	return resp, err
 }
 
 // e2eRates prices every host and model at one rate, for both chains.

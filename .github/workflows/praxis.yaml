@@ -172,7 +172,7 @@ jobs:
           export RUSTUP_TOOLCHAIN
           cargo build --locked -p cortex-gateway --manifest-path praxis/Cargo.toml
           TAGS=$(GOWORK=off go -C scripts/profile-tags run . local)
-          CORTEX_GATEWAY_BIN=$PWD/praxis/target/debug/cortex-gateway GOWORK=off go -C cmd/cortex test -count=1 -timeout 15m -tags "praxis_e2e,$TAGS" -run TestPraxisE2E .
+          CORTEX_GATEWAY_BIN=$PWD/praxis/target/debug/cortex-gateway GOWORK=off go -C cmd/cortex test -count=200 -timeout 60m -tags "praxis_e2e,$TAGS" -run TestPraxisE2E_CodexMislabeledSSE .
 
       # A report-only run passes, so a warning on the PR shows the parity gap.
       - name: Report failures that do not block

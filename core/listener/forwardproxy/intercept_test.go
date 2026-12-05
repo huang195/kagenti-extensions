@@ -327,6 +327,60 @@ func TestIntercept_RefusalAnswersAndDialsNothing(t *testing.T) {
 	}, "an intercept-refused tunnel row under vm-1")
 }
 
+// A binding that returns false without writing its own answer is broken, but
+// the client must still get the 403 the rows record — not net/http's implicit
+// 200.
+func TestIntercept_UnwrittenRefusalGetsA403(t *testing.T) {
+	procs := newFakeProcs(fproc(100, 50, "/bin/claude"))
+	store := session.New(0, 0, 0)
+	defer store.Close()
+	b := &testBinding{
+		c: pipeline.Caller{SessionID: "vm-1"},
+		intercept: func(http.ResponseWriter, *http.Request, string, int, string) (pipeline.Tunnel, bool) {
+			return nil, false
+		},
+	}
+	proxyURL, _, _ := newProcessProxy(t, store, procs, nil, bindAll(b))
+	raw, resp := rawConnect(t, procs, proxyURL, "example.test:443", 100)
+	defer func() { _ = raw.Close() }()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("CONNECT answered %d, want 403: an unwritten refusal must not become an implicit 200", resp.StatusCode)
+	}
+	eventually(t, store, func() bool {
+		return slices.Contains(tunnelReasons(store, "vm-1"), pipeline.TunnelInterceptRefused)
+	}, "an intercept-refused tunnel row under vm-1")
+}
+
+// A binding that wrote a body but no WriteHeader has already committed
+// net/http's implicit 200: the client keeps that answer, and the rows record
+// the 200, not a 403 written after body bytes.
+func TestIntercept_BodyOnlyRefusalKeepsTheWrittenAnswer(t *testing.T) {
+	procs := newFakeProcs(fproc(100, 50, "/bin/claude"))
+	store := session.New(0, 0, 0)
+	defer store.Close()
+	b := &testBinding{
+		c: pipeline.Caller{SessionID: "vm-1"},
+		intercept: func(w http.ResponseWriter, _ *http.Request, _ string, _ int, _ string) (pipeline.Tunnel, bool) {
+			_, _ = w.Write([]byte("no"))
+			return nil, false
+		},
+	}
+	proxyURL, _, _ := newProcessProxy(t, store, procs, nil, bindAll(b))
+	raw, resp := rawConnect(t, procs, proxyURL, "example.test:443", 100)
+	defer func() { _ = raw.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT answered %d, want the implicit 200 the binding's body committed", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "no" {
+		t.Fatalf("body = %q, want the binding's own %q", body, "no")
+	}
+	eventually(t, store, func() bool {
+		return slices.Contains(tunnelReasons(store, "vm-1"), pipeline.TunnelInterceptRefused)
+	}, "an intercept-refused tunnel row under vm-1")
+}
+
 // The guest gets its 200 only after the upstream's TLS handshake verified, and
 // the decrypted request is served on that one connection.
 func TestIntercept_TunnelVerifiesUpstreamBefore200(t *testing.T) {
